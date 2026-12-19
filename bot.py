@@ -147,7 +147,7 @@ def handle_message(msg):
         return
     if URL:
         key = dict(text="⚓ افتح التطبيق", web_app=dict(url=URL))
-        telegram("sendMessage", chat_id=uid, text="أهلًا يا قبطان! اجمع الغنائم وطوّر أسطولك. كل العملات افتراضية.", reply_markup={"inline_keyboard":[[key]]})
+        telegram("sendMessage", chat_id=uid, text="أهلًا يا قبطان! اجمع الغنائم وطوّر أسطولك بعملات اللعبة.", reply_markup={"inline_keyboard":[[key]]})
     else:
         telegram("sendMessage", chat_id=uid, text="أهلًا يا قبطان! اتسجل حسابك. رابط اللعبة لسه قيد التجهيز، جرّب /start لاحقًا.")
     print("Telegram start reply sent", flush=True)

@@ -50,10 +50,11 @@ with bot.connect() as db, db.transaction(force_rollback=True), patch.object(bot,
     db.execute("INSERT INTO vault.decrypted_secrets VALUES ('OTHER','ignore'),('BOT_TOKEN',' fake-token ')")
     assert bot.vault_token() == "fake-token"
     bot.username = ""
-    with patch.object(bot, "telegram", return_value={"username":"test_bot"}) as api, patch.object(bot, "listen") as poll:
+    with patch.object(bot, "telegram", return_value={"username":"test_bot"}) as api, patch.object(bot, "listen") as poll, patch.object(bot.threading, "Thread") as worker:
         bot.start_bot()
         api.assert_called_once_with("getMe")
         poll.assert_called_once()
+        worker.return_value.start.assert_called_once()
     assert b"fake-token" not in client.get("/health").data
     print("Vault simulation passed")
 
@@ -67,3 +68,13 @@ with patch.object(bot, "telegram") as api, patch.object(bot, "URL", "https://exa
     bot.handle_message(dict(msg, chat={"type":"group"}))
     assert api.call_count == 1
 print("Telegram start tests passed with and without domain")
+
+with patch.dict(os.environ, {"APP_URL": ""}), patch.object(bot, "DOMAIN", ""):
+    assert bot.game_url() == "https://tidefleet-production.up.railway.app/"
+with patch.object(bot, "telegram", side_effect=[True, {"type":"web_app", "web_app":{"url":bot.URL}}]) as api:
+    bot.configure_menu()
+    assert bot.menu_ready and client.get("/health").json["menu_ready"]
+    assert api.call_args_list[0].kwargs["menu_button"]["web_app"]["url"] == bot.URL
+with patch.object(bot, "telegram", side_effect=RuntimeError):
+    bot.configure_menu()
+    assert not bot.menu_ready

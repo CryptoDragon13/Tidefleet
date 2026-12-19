@@ -20,9 +20,10 @@ def game_url():
                 return candidate
         except ValueError:
             continue
-    return ""
+    return "https://tidefleet-production.up.railway.app/"
 
 URL = game_url()
+menu_ready = False
 DB = os.getenv("DATABASE_URL")
 username = ""
 PRICES = [1,3,5,10,25,50,75,100,250,500,750,1000]
@@ -47,7 +48,7 @@ def health():
                 db.execute("SELECT 1 FROM tidefleet.players LIMIT 1")
         except psycopg.Error:
             return dict(status="database unavailable"), 503
-    return dict(status="ok", mode="telegram" if username else "demo")
+    return dict(status="ok", mode="telegram" if username else "demo", menu_ready=menu_ready)
 
 def register(uid, parent=None):
     with connect() as db:
@@ -145,7 +146,7 @@ def handle_message(msg):
         telegram("sendMessage", chat_id=uid, text="تعذّر تسجيل حسابك مؤقتًا. جرّب /start بعد دقيقة.")
         return
     if URL:
-        key = dict(text="⚓ افتح الميناء • Play", web_app=dict(url=URL))
+        key = dict(text="⚓ افتح التطبيق", web_app=dict(url=URL))
         telegram("sendMessage", chat_id=uid, text="أهلًا يا قبطان! اجمع الغنائم وطوّر أسطولك. كل العملات افتراضية.", reply_markup={"inline_keyboard":[[key]]})
     else:
         telegram("sendMessage", chat_id=uid, text="أهلًا يا قبطان! اتسجل حسابك. رابط اللعبة لسه قيد التجهيز، جرّب /start لاحقًا.")
@@ -173,6 +174,26 @@ def vault_token():
     return (row[0] or "").strip() if row else ""
 
 
+def configure_menu():
+    global menu_ready
+    button = dict(type="web_app", text="افتح التطبيق", web_app=dict(url=URL))
+    try:
+        telegram("setChatMenuButton", menu_button=button)
+        current = telegram("getChatMenuButton")
+        menu_ready = (current.get("type") == "web_app" and
+                      current.get("web_app", {}).get("url", "").rstrip("/") == URL.rstrip("/"))
+    except Exception:
+        menu_ready = False
+    print("Telegram menu verified" if menu_ready else "Telegram menu unavailable; retrying", flush=True)
+
+
+def menu_worker():
+    while not menu_ready:
+        configure_menu()
+        if not menu_ready:
+            time.sleep(120)
+
+
 def start_bot():
     global TOKEN, username
     while not username:
@@ -188,6 +209,7 @@ def start_bot():
             # Telegram request errors may include a URL containing the token.
             print("Telegram initialization failed. Check Vault and connectivity.", flush=True)
         time.sleep(30)
+    threading.Thread(target=menu_worker, daemon=True).start()
     listen()
 
 
@@ -195,7 +217,5 @@ if __name__ == "__main__":
     from waitress import serve
     if DB:
         migrate()
-        if not URL:
-            print("Game link missing. Generate a Railway public domain and redeploy. Telegram text replies enabled.", flush=True)
         threading.Thread(target=start_bot,daemon=True).start()
     serve(app,host="0.0.0.0",port=int(os.getenv("PORT","8080")))

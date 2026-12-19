@@ -39,3 +39,20 @@ assert run(b,"withdraw",3,3)["bal"]==9.04
 assert len(run(b)["logs"])==2
 assert run(b,"loot",4)["bal"]>=11.49
 print("PostgreSQL game tests passed")
+
+# Simulate the Vault view inside a transaction that is always rolled back.
+from unittest.mock import patch
+from contextlib import nullcontext
+with bot.connect() as db, db.transaction(force_rollback=True), patch.object(bot, "connect", return_value=nullcontext(db)):
+    db.execute("CREATE SCHEMA vault")
+    db.execute("CREATE TABLE vault.decrypted_secrets(name text, decrypted_secret text)")
+    assert bot.vault_token() == ""
+    db.execute("INSERT INTO vault.decrypted_secrets VALUES ('OTHER','ignore'),('BOT_TOKEN',' fake-token ')")
+    assert bot.vault_token() == "fake-token"
+    bot.username = ""
+    with patch.object(bot, "telegram", return_value={"username":"test_bot"}) as api, patch.object(bot, "listen") as poll:
+        bot.start_bot()
+        api.assert_called_once_with("getMe")
+        poll.assert_called_once()
+    assert b"fake-token" not in client.get("/health").data
+    print("Vault simulation passed")

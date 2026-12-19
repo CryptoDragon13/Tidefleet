@@ -10,7 +10,7 @@ from flask import Flask, request
 
 app = Flask(__name__, static_folder="dist", static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 16384
-TOKEN = os.getenv("BOT_TOKEN", "")
+TOKEN = ""
 DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
 URL = os.getenv("APP_URL") or ("https://" + DOMAIN if DOMAIN else "")
 DB = os.getenv("DATABASE_URL")
@@ -140,13 +140,39 @@ def listen():
             print("Polling error",type(error).__name__,flush=True)
             time.sleep(5)
 
+def vault_token():
+    with connect() as db:
+        row = db.execute(
+            "SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name=%s",
+            ("BOT_TOKEN",),
+        ).fetchone()
+    return (row[0] or "").strip() if row else ""
+
+
+def start_bot():
+    global TOKEN, username
+    while not username:
+        try:
+            TOKEN = vault_token()
+            if TOKEN:
+                username = telegram("getMe")["username"]
+                break
+            print("Waiting for BOT_TOKEN in Supabase Vault", flush=True)
+        except psycopg.Error:
+            print("Cannot read Supabase Vault. Check database permissions.", flush=True)
+        except Exception:
+            # Telegram request errors may include a URL containing the token.
+            print("Telegram initialization failed. Check Vault and connectivity.", flush=True)
+        time.sleep(30)
+    listen()
+
+
 if __name__ == "__main__":
     from waitress import serve
     if DB:
         migrate()
-    if TOKEN:
-        if not DB or not URL.startswith("https://"):
-            raise SystemExit("Set DATABASE_URL and HTTPS APP_URL or Railway public domain")
-        username = telegram("getMe")["username"]
-        threading.Thread(target=listen,daemon=True).start()
+        if URL.startswith("https://"):
+            threading.Thread(target=start_bot,daemon=True).start()
+        else:
+            print("Waiting for HTTPS APP_URL or Railway public domain. Restart after setup.", flush=True)
     serve(app,host="0.0.0.0",port=int(os.getenv("PORT","8080")))

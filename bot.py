@@ -1,0 +1,152 @@
+"""Telegram game. All balances are simulation only."""
+import os, time, json, threading, hmac
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qsl
+import psycopg
+from psycopg.types.json import Jsonb
+import requests
+from flask import Flask, request
+
+app = Flask(__name__, static_folder="dist", static_url_path="")
+app.config["MAX_CONTENT_LENGTH"] = 16384
+TOKEN = os.getenv("BOT_TOKEN", "")
+DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+URL = os.getenv("APP_URL") or ("https://" + DOMAIN if DOMAIN else "")
+DB = os.getenv("DATABASE_URL")
+username = ""
+PRICES = [1,3,5,10,25,50,75,100,250,500,750,1000]
+DAILY = [.1,.36,.7,1.6,4.5,10,16.5,24,65,140,225,320]
+
+def connect():
+    return psycopg.connect(DB, connect_timeout=8, prepare_threshold=None)
+
+def migrate():
+    with connect() as db:
+        db.execute(Path(__file__).with_name("schema.sql").read_text())
+
+@app.get("/")
+def index():
+    return app.send_static_file("index.html")
+
+@app.get("/health")
+def health():
+    if DB:
+        try:
+            with connect() as db:
+                db.execute("SELECT 1 FROM tidefleet.players LIMIT 1")
+        except psycopg.Error:
+            return dict(status="database unavailable"), 503
+    return dict(status="ok", mode="telegram" if username else "demo")
+
+def register(uid, parent=None):
+    with connect() as db:
+        if parent == uid or not db.execute("SELECT 1 FROM tidefleet.players WHERE id=%s", (parent,)).fetchone():
+            parent = None
+        new = db.execute("INSERT INTO tidefleet.players(id,parent) VALUES (%s,%s) ON CONFLICT DO NOTHING", (uid,parent))
+        if parent and new.rowcount:
+            db.execute("UPDATE tidefleet.players SET rewards=rewards+.02 WHERE id=%s", (parent,))
+
+def identify(auth):
+    data = dict(parse_qsl(auth))
+    signature = data.pop("hash")
+    check = "\n".join(f"{k}={v}" for k,v in sorted(data.items()))
+    key = hmac.digest(b"WebAppData", TOKEN.encode(), "sha256")
+    digest = hmac.digest(key, check.encode(), "sha256").hex()
+    if not hmac.compare_digest(digest, signature) or not -30 <= time.time()-int(data["auth_date"]) <= 86400:
+        raise ValueError()
+    return int(json.loads(data["user"])["id"])
+
+@app.post("/game")
+def game():
+    if not (TOKEN and DB and username):
+        return {},503
+    body = request.get_json()
+    try:
+        if not isinstance(body["auth"],str):
+            return {},403
+        uid = identify(body["auth"])
+    except (ValueError,KeyError,TypeError):
+        return {},403
+    action = body.get("action")
+    n = body.get("n")
+    with connect() as db:
+        db.execute("INSERT INTO tidefleet.players(id) VALUES (%s) ON CONFLICT DO NOTHING",(uid,))
+        st,ref,parent = db.execute("SELECT state,rewards,parent FROM tidefleet.players WHERE id=%s FOR UPDATE",(uid,)).fetchone()
+        now = int(time.time()*1000)
+        today = datetime.now(timezone.utc).date().isoformat()
+        if not st:
+            st = dict(n=2,bal=4.04,pool=2.45,at=now,day="",version=0)
+        if action != "read" and body.get("version") != st["version"]:
+            return {},409
+        st["pool"] += max(0,now-st["at"])*sum(DAILY[:st["n"]])/86400000
+        st["at"] = now
+        if action == "gift" and st["day"] != today:
+            st["day"] = today
+            st["bal"] += 3
+        elif action == "loot":
+            st["bal"] += st["pool"]
+            st["pool"] = 0
+        elif action == "buy" and type(n) is int and n==st["n"] and n<len(PRICES) and st["bal"]>=PRICES[n]:
+            st["n"] += 1
+            st["bal"] -= PRICES[n]
+        elif action == "collect":
+            st["bal"] += float(ref)
+            ref = 0
+        elif action in ("deposit","withdraw"):
+            deposit = action=="deposit"
+            method = body.get("method")
+            if type(method) is not int or method not in (0,1) or type(n) not in (int,float) or not (1 if deposit else 3)<=n<=10000 or round(n,2)!=n:
+                return {},400
+            if not deposit and n>st["bal"]:
+                return {},400
+            st["bal"] += n if deposit else -n
+            db.execute("INSERT INTO tidefleet.transfers(player,at_ms,kind,method,amount) VALUES(%s,%s,%s,%s,%s)",(uid,now,1 if deposit else 2,method,n))
+            if deposit:
+                db.execute("UPDATE tidefleet.players SET deposits=deposits+%s WHERE id=%s",(n,uid))
+                if parent:
+                    db.execute("UPDATE tidefleet.players SET rewards=rewards+%s*0.15 WHERE id=%s",(n,parent))
+        elif action!="read":
+            return {},400
+        st["bal"]=round(st["bal"],8)
+        st["version"] += int(action!="read")
+        db.execute("UPDATE tidefleet.players SET state=%s,rewards=%s WHERE id=%s",(Jsonb(st),ref,uid))
+        friends=[dict(id=i,date=d.isoformat(),n=float(v)) for i,(d,v) in enumerate(db.execute("SELECT joined,deposits FROM tidefleet.players WHERE parent=%s ORDER BY joined,id",(uid,)),1)]
+        logs=[dict(at=a,tab=k,i=m,n=float(v)) for a,k,m,v in db.execute("SELECT at_ms,kind,method,amount FROM tidefleet.transfers WHERE player=%s ORDER BY id DESC LIMIT 100",(uid,))]
+        return dict(**st,bot=username,ref=float(ref),friends=friends,logs=logs)
+
+def telegram(method, **kwargs):
+    response = requests.post("https://api.telegram.org/bot"+TOKEN+"/"+method,json=kwargs,timeout=40)
+    if not response.ok:
+        raise RuntimeError("Telegram returned HTTP "+str(response.status_code))
+    return response.json()["result"]
+
+def listen():
+    offset = 0
+    while True:
+        try:
+            for u in telegram("getUpdates",offset=offset,timeout=25,allowed_updates=["message"]):
+                offset = u["update_id"]+1
+                msg = u.get("message",{})
+                parts = msg.get("text","").split()
+                if not parts or parts[0] != "/start" or msg["chat"]["type"] != "private":
+                    continue
+                uid = msg["from"]["id"]
+                parent = int(parts[1]) if len(parts)==2 and parts[1].isdecimal() and len(parts[1])<=16 else None
+                register(uid,parent)
+                key = dict(text="⚓ افتح الميناء • Play",web_app=dict(url=URL))
+                telegram("sendMessage",chat_id=uid,text="أهلًا يا قبطان! اجمع الغنائم وطوّر أسطولك. كل العملات افتراضية.",reply_markup={"inline_keyboard":[[key]]})
+        except Exception as error:
+            print("Polling error",type(error).__name__,flush=True)
+            time.sleep(5)
+
+if __name__ == "__main__":
+    from waitress import serve
+    if DB:
+        migrate()
+    if TOKEN:
+        if not DB or not URL.startswith("https://"):
+            raise SystemExit("Set DATABASE_URL and HTTPS APP_URL or Railway public domain")
+        username = telegram("getMe")["username"]
+        threading.Thread(target=listen,daemon=True).start()
+    serve(app,host="0.0.0.0",port=int(os.getenv("PORT","8080")))

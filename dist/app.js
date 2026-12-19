@@ -1,0 +1,56 @@
+const $=s=>document.querySelector(s),dlg=$('dialog'),page=$('#page'),tm=()=>Date.now(),tg=window.Telegram?.WebApp,live=!!tg?.initData
+tg?.ready()
+let en=localStorage.lang=='en',t=(a,b)=>en?b:a,tab=0,timeout
+const key='tide3-'+(tg?.initDataUnsafe?.user?.id||'guest'),s=JSON.parse(localStorage.getItem(key)||'null')||{bal:4.04,n:2,pool:2.45,at:tm(),logs:[],day:'',ref:0,friends:[],id:Math.random().toString(36).slice(2,10)},save=()=>localStorage.setItem(key,JSON.stringify(s))
+const names=['النسيم','اليمامة','الصقر','الزمرد','الشفق','الشمس','اللؤلؤة','اللهيب','الغراب','العاصفة','العنقاء','التاج'],english=['Breeze','Dove','Falcon','Emerald','Twilight','Sunrise','Pearl','Inferno','Raven','Storm','Phoenix','Crown'],price=[1,3,5,10,25,50,75,100,250,500,750,1000],daily=[.1,.36,.7,1.6,4.5,10,16.5,24,65,140,225,320],nameOf=i=>(en?english:names)[i],rate=()=>daily.slice(0,s.n).reduce((a,b)=>a+b,0),pool=()=>s.pool+Math.max(0,tm()-s.at)*rate()/86400000,day=()=>new Date().toISOString().slice(0,10),fmt=x=>'<b dir="ltr">'+x.toFixed(2)+'</b>',coin='<i></i>',ship=i=>'<div class="ship" style="background-position:'+i%3*50+'% '+[-1.4,28.6,59.3,90.5][Math.floor(i/3)]+'%"></div>'
+const paths=['M12 2v19M8 6h8M3 13c0 10 18 10 18 0M1 15l2-3 3 3m12 0 3-3 2 3M10 4a2 2 0 1 0 4 0 2 2 0 1 0-4 0','M3 14h18l-4 5H7zM12 2v12M9 5l-5 6h5zM15 6l5 5h-5zM3 22q3-2 6 0 3-2 6 0 3-2 6 0','M12 2v13m-5-5 5 5 5-5M4 15v6h16v-6','M12 16V3m-5 5 5-5 5 5M4 15v6h16v-6','M2 21v-2a6 6 0 0 1 12 0v2M4 7a4 4 0 1 0 8 0 4 4 0 1 0-8 0M16 4q7 3 0 7m1 3q5 1 5 7','M3 8h18v4H3zM5 12v9h14v-9M12 8v13M12 8Q3 7 6 3Q9 0 12 8Q15 0 18 3Q21 7 12 8','M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3']
+const icon=i=>'<svg viewBox="0 0 24 24"><path d="'+paths[i]+'"/></svg>',btn=(label,action,cls='',off=false)=>'<button class="'+cls+'" onclick="'+action+'" '+(off?'disabled':'')+'>'+label+'</button>'
+function toast(a){clearTimeout(timeout);$('#toast').textContent=a;$('#toast').hidden=false;timeout=setTimeout(()=>$('#toast').hidden=true,2700)}
+function show(title,body){dlg.innerHTML='<div class=row><h2>'+title+'</h2>'+btn('×','dlg.close()','close')+'</div>'+body;dlg.showModal()}
+function done(msg){dlg.close();s.bal=+s.bal.toFixed(6);save();render();toast(msg)}
+function render(){
+document.documentElement.dir=en?'ltr':'rtl';document.documentElement.lang=en?'en':'ar'
+$('header').innerHTML='<div class="group gold">'+icon(0)+'<h1>'+t('أسطول المدّ','Tidefleet')+'</h1></div><div class=group><span class=wallet>'+coin+' '+fmt(s.bal)+'</span>'+btn(en?'عربي':'EN','lang()')+'</div>'
+$('nav').innerHTML=t(['الميناء','إيداع','سحب','دعوات'],['Harbor','Deposit','Withdraw','Invite']).map((v,i)=>btn(icon(i+1)+v,'tab='+i+';render()',tab==i?'on':'')).join('')
+$('footer').textContent=t('عملات لعب تجريبية فقط • لا توجد تحويلات مالية','Simulated game coins only • No real transfers')
+if(tab==3)return invites()
+if(tab)return wallet()
+page.innerHTML='<section class=hero style="direction:rtl"><div dir="'+(en?'ltr':'rtl')+'"><p>'+t('غنائم الأسطول','Fleet treasure')+'</p><strong id=count dir=ltr></strong><small>+ '+rate().toFixed(2)+' '+t('عملة يوميًا','coins per day')+'</small>'+btn(coin+t('اجمع الغنائم','Collect loot'),'collect()','cta')+'</div></section><div class="row heading"><h2>'+t('أسطولي','My fleet')+' <small dir=ltr>'+s.n+' / 12</small></h2>'+btn(icon(5)+(s.day==day()?t('تم الاستلام','Claimed'):t('كنز اليوم','Daily chest')),'gift()','gift',s.day==day())+'</div><div class=grid>'+price.map((p,i)=>'<article class="'+(i<s.n?'owned':i==s.n?'next':'')+'"><div class=row><span dir=ltr># '+String(i+1).padStart(2,'0')+'</span><span class="'+(i<s.n?'mint':'gold')+'">'+(i<s.n?t('في البحر','At sea'):i==s.n?t('متاحة','Available'):icon(6))+'</span></div>'+ship(i)+'<h3>'+nameOf(i)+'</h3><p>'+fmt(daily[i])+' '+t('عملة يوميًا','coins/day')+'</p>'+btn(i<s.n?t('تفاصيل','Details'):coin+' '+p+' '+t('شراء','Buy'),'details('+i+')',i==s.n?'cta':'')+'</article>').join('')+'</div>';tick()}
+function tick(){if($('#count'))$('#count').textContent=pool().toFixed(6)}
+function lang(){en=!en;localStorage.lang=en?'en':'ar';render()}
+function collect(){if(live)return sync('loot');const n=Math.floor(pool()*1e6)/1e6;s.bal+=n;s.pool=pool()-n;s.at=tm();done(t('جمعت ','Collected ')+n.toFixed(6))}
+function gift(){if(s.day!=day())show(t('كنز اليوم','Daily chest'),'<p>'+t('هدية اليوم ٣ عملات. يتجدد الصندوق عند منتصف الليل بالتوقيت العالمي.','3 free coins. Resets at midnight UTC.')+'</p>'+btn(t('استلم الهدية','Claim reward'),'claim()','cta'))}
+function claim(){if(live)return sync('gift');if(s.day==day())return;s.day=day();s.bal+=3;done(t('استلمت ٣ عملات','3 coins added'))}
+function details(i){show(nameOf(i),ship(i)+'<p>'+t('السعر ','Price ')+fmt(price[i])+'</p><p>'+t('الإنتاج اليومي ','Daily output ')+fmt(daily[i])+' ('+Math.round(daily[i]/price[i]*100)+'%)</p><p>'+t('إنتاج ٣٠ يومًا ','30-day output ')+fmt(30*daily[i])+'</p>'+(i<s.n?t('ضمن أسطولك','Already owned'):i>s.n?t('اشترِ أولًا سفينة ','First buy ')+nameOf(i-1):s.bal<price[i]?btn(t('إيداع تجريبي','Demo deposit'),'dlg.close();tab=1;render()','cta'):btn(t('تأكيد الشراء','Confirm purchase'),'buy('+i+')','cta')))}
+function buy(i){if(live)return sync('buy',i);if(i!=s.n||s.bal<price[i])return;s.pool=pool();s.at=tm();s.n++;s.bal-=price[i];done(t('انضمّت السفينة لأسطولك','Ship joined your fleet'))}
+const methods=['GRAM','USDT'],min=()=>tab==1?1:3
+function wallet(){let logs=s.logs.filter(x=>x.tab==tab)
+page.innerHTML='<section><h2>'+t(tab==1?'إيداع تجريبي':'سحب تجريبي',tab==1?'Demo deposit':'Demo withdrawal')+'</h2><p>'+t('محاكاة بعملات اللعبة فقط','Simulation with game coins only')+'</p>'+methods.map((m,i)=>btn('<span class=group><span class=badge style="background:'+(i?'#0e9988':'#1685ce')+'">'+(i?'₮':'◇')+'</span><span dir=ltr>'+m+' · TON</span></span><small>'+t('الحد الأدنى ','Minimum ')+min()+'</small>','pay('+i+')','method')).join('')+'</section><section class=logs><h3>'+t('سجل العمليات','History')+'</h3>'+(logs.map(x=>'<div class=row><small>'+new Date(x.at).toLocaleDateString('en-GB')+'</small>'+methods[x.i]+fmt(x.n)+'<span class=mint>'+(tm()-x.at<5000?t('معلّقة','Pending'):t('تمت','Done'))+'</span></div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>'}
+function pay(i){show(methods[i]+' · TON','<p>'+t('رصيد تجريبي فقط. الحد الأدنى ','Simulation only. Minimum ')+min()+'</p><form onsubmit="event.preventDefault();transfer('+i+')"><label>'+t('عدد العملات','Coins')+'<input id=amt type=number min='+min()+' max=10000 step=.01 required value='+min()+'></label>'+(tab==2?'<label>'+t('عنوان تجريبي','Demo address')+'<input required value="DEMO-TON-01" maxlength=80></label>':'')+'<p class=gold id=err></p><button class=cta>'+t('تأكيد المحاكاة','Confirm simulation')+'</button></form>')}
+function transfer(i){let n=+$('#amt').value;if(tab==2&&n>s.bal)return $('#err').textContent=t('الرصيد غير كافٍ','Insufficient coins');if(live)return sync(tab==1?'deposit':'withdraw',n,i);s.bal+=tab==1?n:-n;s.logs.unshift({at:tm(),tab,n,i});done(t('تم تسجيل العملية التجريبية','Simulation recorded'));setTimeout(()=>{if(tab==1||tab==2)wallet()},5100)}
+let bot='',busy=false
+async function sync(action='read',n,method){
+ if(busy)return
+ busy=true
+ try{
+  const r=await fetch('/game',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth:tg.initData,action,n,method,version:s.version})})
+  if(!r.ok)throw Error()
+  const state=await r.json()
+  bot=state.bot
+  Object.assign(s,state)
+  dlg.close()
+  render()
+  if(action!='read')toast(t('تم تحديث الرصيد','Balance updated'))
+  if(action=='deposit'||action=='withdraw')setTimeout(()=>{if(tab==1||tab==2)wallet()},5100)
+ }catch{
+  dlg.close()
+  page.innerHTML='<section>'+t('تعذر تحديث البيانات. أعد المزامنة أو افتح اللعبة مجددًا من البوت.','Sync failed. Retry or reopen the game from Telegram.')+btn(t('تحديث','Retry'),'sync()','cta')+'</section>'
+ }finally{busy=false}
+}
+function invites(){let link=bot?'https://t.me/'+bot+'?start='+tg.initDataUnsafe.user.id:location.origin+location.pathname+'?invite='+s.id
+page.innerHTML='<section><h2>'+t('ادعُ طاقمك','Invite your crew')+'</h2><div class=stack><div class=row><span>'+coin+' '+fmt(s.ref)+'</span>'+btn(t('جمع المكافآت','Collect rewards'),'reward()','gift',!s.ref)+'</div><div class=row><input id=link dir=ltr readonly value="'+link+'">'+btn(t('نسخ','Copy'),'copyLink()')+'</div><p>'+t('٠٫٠٢ عملة لكل صديق و١٥٪ من إيداعاته التجريبية.','0.02 coins per friend and 15% of simulated deposits.')+'</p>'+(live?btn(t('تحديث','Refresh'),'sync()'):'<small>'+t('رابط المعاينة خاص. جرّب الدعوة محليًا هنا.','Private preview. Simulate a referral here.')+'</small>'+btn(t('محاكاة دعوة وإيداع ١٠ عملات','Simulate invite + 10 coins'),'demo()'))+'</div></section><section class=logs><h3>'+t('سجل الدعوات','Invitations')+'</h3><p>'+t('الصديق • الإيداع • المكافأة','Friend • Deposit • Reward')+'</p>'+(s.friends.map(x=>'<div class=row><small>'+x.date+'</small>#'+x.id+fmt(x.n)+fmt(.02+.15*x.n)+'</div>').join('')||t('لا توجد دعوات بعد','No invitations yet'))+'</section>'}
+function demo(){s.friends.unshift({date:day(),id:s.friends.length+1,n:10});s.ref+=1.52;save();render()}
+function reward(){if(live)return sync('collect');s.bal+=s.ref;s.ref=0;done(t('تم جمع المكافآت','Rewards added'))}
+async function copyLink(){let a=$('#link');a.select();try{await navigator.clipboard.writeText(a.value)}catch{if(!document.execCommand('copy'))return toast(t('انسخ الرابط المحدد','Copy the selected link'))}toast(t('تم النسخ','Copied'))}
+if(live){page.textContent=t('جارٍ فتح الميناء…','Loading…');sync()}else{save();render()}
+setInterval(tick,250)

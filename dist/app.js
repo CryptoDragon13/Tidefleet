@@ -8,11 +8,53 @@ const icon=i=>'<svg viewBox="0 0 24 24"><path d="'+paths[i]+'"/></svg>',btn=(lab
 function toast(a){clearTimeout(timeout);$('#toast').textContent=a;$('#toast').hidden=false;timeout=setTimeout(()=>$('#toast').hidden=true,2700)}
 function show(title,body){dlg.innerHTML='<div class=row><h2>'+title+'</h2>'+btn('×','dlg.close()','close')+'</div>'+body;dlg.showModal()}
 function done(msg){dlg.close();s.bal=+s.bal.toFixed(6);save();render();toast(msg)}
+let reviewQueue=[],reviewBusy=false
+function operationStatus(status){
+ return ({pending:t('بانتظار الإدارة','Pending review'),approved:t('مقبول داخل اللعبة','Approved in game'),rejected:t('مرفوض • عاد الرصيد','Rejected • Refunded'),recorded:t('مسجّلة','Recorded')})[status]||t('مسجّلة','Recorded')
+}
+function reviewPanel(data){
+ reviewQueue=data.pending
+ return '<section><h3>'+t('محفظة الاستلام','Receiving wallet')+'</h3><p>'+t('عنوان Tonkeeper العام فقط. لا تدخل كلمات الاسترداد أو المفتاح الخاص.','Public Tonkeeper address only. Never enter a recovery phrase or private key.')+'</p><form onsubmit="event.preventDefault();confirmReview(-1)"><input id=publicWallet required dir=ltr autocomplete=off spellcheck=false placeholder="UQ… / EQ…" aria-label="TON" pattern="[A-Za-z0-9_\\-]{48}" maxlength=48><button class=gift>'+t('حفظ العنوان','Save address')+'</button></form></section>'+
+ '<section class=logs><div class=row><h3>'+t('طلبات السحب','Withdrawals')+'</h3>'+btn(t('تحديث','Refresh'),'adminPage()','gift')+'</div><p>'+t('الموافقة تخص عملات اللعبة فقط ولا ترسل أموالًا. الرفض يعيد المبلغ المحجوز.','Approval applies to game coins only. No money is sent. Rejection returns the reserved coins.')+'</p>'+
+ (reviewQueue.map((x,i)=>'<div class=row><span dir=ltr>#'+x.id+' · ID '+x.player+'</span><small>'+new Date(x.at).toLocaleString()+'</small><span>'+fmt(x.amount)+' · '+methods[x.method]+'</span><div class=group>'+btn(t('موافقة','Approve'),'confirmReview('+i+',true)','gift')+btn(t('رفض','Reject'),'confirmReview('+i+',false)')+'</div></div>').join('')||'<small>'+t('لا توجد طلبات معلّقة','No pending requests')+'</small>')+'</section>'
+}
+let reviewPayload
+function confirmReview(i,approve){
+ const x=reviewQueue[i]
+ let msg,title
+ if(i===-1){
+  const address=$('#publicWallet').value.trim()
+  if(!/^[a-zA-Z0-9_-]{48}$/.test(address))return toast(t('تحقق من عنوان TON','Check TON address'))
+  title=t('تأكيد حفظ العنوان','Confirm address')
+  msg='<span dir=ltr style="overflow-wrap:anywhere">'+address+'</span>'
+  reviewPayload={decision:'wallet',address}
+ }else{
+  title=approve?t('تأكيد الموافقة','Approve request'):t('تأكيد الرفض','Reject request')
+  msg='<span dir=ltr>ID '+x.player+' · '+fmt(x.amount)+' '+methods[x.method]+'</span><br>'+(approve?t('لن يتم إرسال أموال أو خصم المبلغ مرة أخرى.','No transfer or second deduction will occur.'):t('سيعود المبلغ إلى رصيد اللاعب.','Coins will return to the player.'))
+  reviewPayload={decision:approve?'approved':'rejected',id:x.id}
+ }
+ show(title,'<p>'+msg+'</p>'+btn(t('تأكيد','Confirm'),'submitReview()','cta'))
+}
+async function submitReview(){
+ if(reviewBusy)return
+ reviewBusy=true
+ try{
+  const response=await fetch('/admin/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth:tg.initData,...reviewPayload})})
+  dlg.close()
+  if(response.status===400)return toast(t('عنوان TON غير صالح. راجع العنوان.','Invalid TON address. Check it again.'))
+  if(response.status===409)toast(t('سبق التعامل مع الطلب','Already reviewed'))
+  else if(!response.ok)throw Error()
+  else toast(t('تم الحفظ','Saved'))
+  await sync()
+ }catch{dlg.close();toast(t('تعذر التأكيد. حدّث القائمة.','Unable to confirm. Refresh the list.'))}
+ finally{reviewBusy=false}
+}
+
 let adminRequest=0
 async function adminPage(player=null){
  if(!live||!s.admin||tab!==4)return
  const ticket=++adminRequest
- page.innerHTML='<section><div class=row><h2>'+t('لوحة الإدارة','Administration')+'</h2>'+btn(t('الكل','Overview'),'adminPage()','gift')+'</div><form class=row onsubmit="event.preventDefault();adminPage(Number(this.elements.pid.value))"><input name=pid required type=text inputmode=numeric pattern="[0-9]{1,16}" placeholder="'+t('رقم اللاعب على تيليجرام','Telegram user ID')+'"><button>'+t('بحث','Search')+'</button></form><small>'+t('عرض فقط • الأرصدة بعملات اللعبة','Read only • Game coins')+'</small></section><div id=report></div>'
+ page.innerHTML='<section><div class=row><h2>'+t('لوحة الإدارة','Administration')+'</h2>'+btn(t('الكل','Overview'),'adminPage()','gift')+'</div><form class=row onsubmit="event.preventDefault();adminPage(Number(this.elements.pid.value))"><input name=pid required type=text inputmode=numeric pattern="[0-9]{1,16}" placeholder="'+t('رقم اللاعب على تيليجرام','Telegram user ID')+'"><button>'+t('بحث','Search')+'</button></form><small>'+t('الأرصدة بعملات اللعبة','Balances in game coins')+'</small></section><div id=report></div>'
  const report=$('#report')
  if(player) $('input[name=pid]').value=player
  report.textContent=t('جارٍ التحميل…','Loading…')
@@ -25,7 +67,8 @@ async function adminPage(player=null){
  const data=await r.json(),p=data.profile
  const info=p?[[t('رقم اللاعب','Player ID'),p.id],[t('تاريخ الانضمام','Joined'),p.joined],[t('الرصيد','Balance'),fmt(p.balance)],[t('السفن','Ships'),p.ships],[t('الدعوات','Invites'),p.refs],[t('مكافآت غير مجمعة','Unclaimed rewards'),fmt(p.rewards)]]:
  [[t('اللاعبون','Players'),data.players],[t('عن طريق دعوة','Referred players'),data.invited],[t('إجمالي الإيداع','Total deposits'),fmt(data.deposits)],[t('إجمالي السحب','Total withdrawals'),fmt(data.withdrawals)]]
- report.innerHTML='<section class=logs>'+info.map(([k,v])=>'<div class=row>'+k+'<span dir=ltr>'+v+'</span></div>').join('')+'</section><section class=logs><h3>'+t('أحدث العمليات','Recent activity')+'</h3>'+(data.logs.map(x=>'<div class=row><small dir=ltr>'+new Date(x.at).toLocaleDateString('en-GB')+' · #'+x.player+'</small><span>'+(x.kind===1?t('إيداع','Deposit'):t('سحب','Withdrawal'))+' '+methods[x.method]+'</span>'+fmt(x.amount)+'</div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>'
+ report.innerHTML=(p?'':reviewPanel(data))+'<section class=logs>'+info.map(([k,v])=>'<div class=row>'+k+'<span dir=ltr>'+v+'</span></div>').join('')+'</section><section class=logs><h3>'+t('أحدث العمليات','Recent activity')+'</h3>'+(data.logs.map(x=>'<div class=row><small dir=ltr>'+new Date(x.at).toLocaleDateString('en-GB')+' · #'+x.player+'</small><span>'+(x.kind===1?t('إيداع','Deposit'):t('سحب','Withdrawal'))+' '+methods[x.method]+' · '+operationStatus(x.status)+'</span>'+fmt(x.amount)+'</div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>'
+ if(!p)$('#publicWallet').value=data.wallet||''
  }catch{report.textContent=t('تعذر تحميل البيانات. أعد المحاولة.','Unable to load data. Try again.')}
 }
 
@@ -48,8 +91,8 @@ function details(i){show(nameOf(i),ship(i)+'<p>'+t('السعر ','Price ')+fmt(p
 function buy(i){if(live)return sync('buy',i);if(i!=s.n||s.bal<price[i])return;s.pool=pool();s.at=tm();s.n++;s.bal-=price[i];done(t('انضمّت السفينة لأسطولك','Ship joined your fleet'))}
 const methods=['GRAM','USDT'],min=()=>tab==1?1:3
 function wallet(){let logs=s.logs.filter(x=>x.tab==tab)
-page.innerHTML='<section><h2>'+t(tab==1?'إيداع عملات اللعبة':'سحب عملات اللعبة',tab==1?'Deposit game coins':'Withdraw game coins')+'</h2><p>'+t('العمليات داخل اللعبة فقط. التحويلات المالية غير متاحة حاليًا.','In-game coins only. Money transfers are currently unavailable.')+'</p>'+methods.map((m,i)=>btn('<span class=group><span class=badge style="background:'+(i?'#0e9988':'#1685ce')+'">'+(i?'₮':'◇')+'</span><span dir=ltr>'+m+' · TON</span></span><small>'+t('الحد الأدنى ','Minimum ')+min()+'</small>','pay('+i+')','method')).join('')+'</section><section class=logs><h3>'+t('سجل العمليات','History')+'</h3>'+(logs.map(x=>'<div class=row><small>'+new Date(x.at).toLocaleDateString('en-GB')+'</small>'+methods[x.i]+fmt(x.n)+'<span class=mint>'+(tm()-x.at<5000?t('معلّقة','Pending'):t('تمت','Done'))+'</span></div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>'}
-function pay(i){show(methods[i]+' · TON','<p>'+t('يتغيّر رصيد اللعبة فقط، ولا تُنقل أموال من المحفظة أو إليها. الحد الأدنى ','Only your game balance changes. No funds move to or from a wallet. Minimum ')+min()+'</p><form onsubmit="event.preventDefault();transfer('+i+')"><label>'+t('عدد العملات','Coins')+'<input id=amt type=number min='+min()+' max=10000 step=.01 required value='+min()+'></label>'+'<p class=gold id=err></p><button class=cta>'+t('تأكيد تعديل رصيد اللعبة','Confirm game balance change')+'</button></form>')}
+page.innerHTML='<section><h2>'+t(tab==1?'إيداع عملات اللعبة':'سحب عملات اللعبة',tab==1?'Deposit game coins':'Withdraw game coins')+'</h2><p>'+t('العمليات داخل اللعبة فقط. التحويلات المالية غير متاحة حاليًا.','In-game coins only. Money transfers are currently unavailable.')+'</p>'+methods.map((m,i)=>btn('<span class=group><span class=badge style="background:'+(i?'#0e9988':'#1685ce')+'">'+(i?'₮':'◇')+'</span><span dir=ltr>'+m+' · TON</span></span><small>'+t('الحد الأدنى ','Minimum ')+min()+'</small>','pay('+i+')','method')).join('')+'</section><section class=logs><h3>'+t('سجل العمليات','History')+'</h3>'+(live?btn(t('تحديث','Refresh'),'sync()','gift'):'')+(logs.map(x=>'<div class=row><small>'+new Date(x.at).toLocaleDateString('en-GB')+'</small>'+methods[x.i]+fmt(x.n)+'<span class=mint>'+operationStatus(x.status)+'</span></div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>'}
+function pay(i){show(methods[i]+' · TON','<p>'+t('يتغيّر رصيد اللعبة فقط، ولا تُنقل أموال من المحفظة أو إليها. الحد الأدنى ','Only your game balance changes. No funds move to or from a wallet. Minimum ')+min()+'</p><form onsubmit="event.preventDefault();transfer('+i+')"><label>'+t('عدد العملات','Coins')+'<input id=amt type=number min='+min()+' max=10000 step=.01 required value='+min()+'></label>'+(live&&tab===2?'<p>'+t('يُحجز المبلغ لحين مراجعة الإدارة ويعود لرصيدك عند الرفض.','Coins are reserved pending review and refunded if rejected.')+'</p>':'')+'<p class=gold id=err></p><button class=cta>'+(live&&tab===2?t('إرسال طلب سحب','Request withdrawal'):t('تأكيد تعديل رصيد اللعبة','Confirm game balance change'))+'</button></form>')}
 function transfer(i){let n=+$('#amt').value;if(tab==2&&n>s.bal)return $('#err').textContent=t('الرصيد غير كافٍ','Insufficient coins');if(live)return sync(tab==1?'deposit':'withdraw',n,i);s.bal+=tab==1?n:-n;s.logs.unshift({at:tm(),tab,n,i});done(t('تم تحديث رصيد اللعبة','Game balance updated'));setTimeout(()=>{if(tab==1||tab==2)wallet()},5100)}
 let bot='',busy=false
 async function sync(action='read',n,method){
@@ -63,7 +106,7 @@ async function sync(action='read',n,method){
   Object.assign(s,state)
   dlg.close()
   render()
-  if(action!='read')toast(t('تم تحديث الرصيد','Balance updated'))
+  if(action!='read')toast(action==='withdraw'?t('تم إرسال طلب السحب','Request submitted'):t('تم تحديث الرصيد','Balance updated'))
   if(action=='deposit'||action=='withdraw')setTimeout(()=>{if(tab==1||tab==2)wallet()},5100)
  }catch{
   dlg.close()

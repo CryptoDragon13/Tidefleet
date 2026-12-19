@@ -103,3 +103,28 @@ with patch.object(bot,"TELEGRAM_KEY",key.public_key()):
     assert client.post("/admin",json=dict(auth=first,player=b)).json["profile"]["ships"]==3
     assert client.post("/admin",json=dict(auth=first,player=-1)).status_code==400
 print("Admin access tests passed")
+
+import binascii
+raw = bytes([81,0])+secrets.token_bytes(32)
+addr = base64.urlsafe_b64encode(raw+binascii.crc_hqx(raw,0).to_bytes(2,"big")).decode()
+with patch.object(bot,"TELEGRAM_KEY",key.public_key()):
+    def decide(auth,decision,rid=0,address=None):
+        return client.post("/admin/review",json=dict(auth=auth,decision=decision,id=rid,address=address))
+    assert decide(other,"wallet",address=addr).status_code==403
+    assert decide(first,"wallet",address="invalid").status_code==400
+    assert decide(first,"wallet",address=addr).status_code==200
+    overview = client.post("/admin",json=dict(auth=first)).json
+    assert overview["wallet"] == addr
+    rid = next(x["id"] for x in overview["pending"] if x["player"]==b)
+    before = run(b)
+    assert decide(other,"approved",rid).status_code==403
+    assert decide(first,"rejected",rid).status_code==200
+    assert decide(first,"rejected",rid).status_code==409
+    after = run(b)
+    assert abs(after["bal"]-before["bal"]-3)<1e-7
+    held = run(b,"withdraw",after["version"],3)
+    rid = next(x["id"] for x in client.post("/admin",json=dict(auth=first)).json["pending"] if x["player"]==b)
+    assert decide(first,"approved",rid).status_code==200
+    assert decide(first,"rejected",rid).status_code==409
+    assert run(b)["bal"]==held["bal"] and run(b)["logs"][0]["status"]=="approved"
+print("Manual review and public address tests passed")

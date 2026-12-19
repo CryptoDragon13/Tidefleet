@@ -89,6 +89,54 @@ def can_view_admin(db, uid, auth):
     except (InvalidSignature, KeyError, ValueError, TypeError):
         return False
 
+def valid_address(value):
+    import binascii
+    import re
+    if not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9_-]{48}",value):
+        return False
+    raw = base64.urlsafe_b64decode(value)
+    return (raw[0] in (17,81) and raw[1]==0 and
+            binascii.crc_hqx(raw[:-2],0)==int.from_bytes(raw[-2:],"big"))
+
+
+@app.post("/admin/review")
+def review():
+    body = request.get_json(silent=True)
+    if not (TOKEN and DB and username and isinstance(body,dict) and isinstance(body.get("auth"),str)):
+        return {},403
+    try:
+        uid = identify(body["auth"])
+    except (ValueError,KeyError,TypeError):
+        return {},403
+    with connect() as db:
+        if not can_view_admin(db,uid,body["auth"]):
+            return {},403
+        decision = body.get("decision")
+        if decision == "wallet":
+            address = body.get("address")
+            if not valid_address(address):
+                return {},400
+            db.execute("""INSERT INTO tidefleet.wallet_settings(address,updated_by) VALUES(%s,%s)
+                          ON CONFLICT(singleton) DO UPDATE SET address=excluded.address,
+                          updated_by=excluded.updated_by,updated_at=now()""",(address,uid))
+            return {"saved":True}
+        rid = body.get("id")
+        if decision not in ("approved","rejected") or type(rid) is not int or not 0<rid<2**53:
+            return {},400
+        row = db.execute("""UPDATE tidefleet.transfers
+            SET status=%s,reviewed_by=%s,reviewed_at=now()
+            WHERE id=%s AND kind=2 AND status='pending' RETURNING player,amount""",
+            (decision,uid,rid)).fetchone()
+        if not row:
+            return {},409
+        if decision == "rejected":
+            player,amount = row
+            state = db.execute("SELECT state FROM tidefleet.players WHERE id=%s FOR UPDATE",(player,)).fetchone()[0]
+            state["bal"] = round(state["bal"]+float(amount),8)
+            state["version"] += 1
+            db.execute("UPDATE tidefleet.players SET state=%s WHERE id=%s",(Jsonb(state),player))
+        return {"status":decision}
+
 @app.post("/admin")
 def admin():
     body = request.get_json(silent=True)
@@ -106,7 +154,7 @@ def admin():
         if target is not None and (type(target) is not int or not 0 < target < 2**53):
             return {},400
         count, invited = db.execute("SELECT count(*),count(parent) FROM tidefleet.players").fetchone()
-        sums = db.execute("SELECT kind,sum(amount) FROM tidefleet.transfers GROUP BY kind").fetchall()
+        sums = db.execute("SELECT kind,sum(amount) FROM tidefleet.transfers WHERE status IN ('recorded','approved') GROUP BY kind").fetchall()
         totals = {k:float(n) for k,n in sums}
         profile = None
         if target:
@@ -118,12 +166,16 @@ def admin():
             joined,state,rewards,refs = row
             profile = dict(id=target,joined=joined.isoformat(),balance=state.get("bal",4.04),
                            ships=state.get("n",2),rewards=float(rewards),refs=refs)
-        query = "SELECT player,at_ms,kind,method,amount FROM tidefleet.transfers"
+        query = "SELECT player,at_ms,kind,method,amount,status FROM tidefleet.transfers"
         if target:
             query += " WHERE player=%s"
         rows = db.execute(query+" ORDER BY id DESC LIMIT 20",(target,) if target else ()).fetchall()
-        logs = [dict(player=i,at=a,kind=k,method=m,amount=float(n)) for i,a,k,m,n in rows]
-        return dict(players=count,invited=invited,deposits=totals.get(1,0),
+        logs = [dict(player=i,at=a,kind=k,method=m,amount=float(n),status=status) for i,a,k,m,n,status in rows]
+        wallet = db.execute("SELECT address FROM tidefleet.wallet_settings").fetchone()
+        queue = db.execute("""SELECT id,player,at_ms,method,amount FROM tidefleet.transfers
+            WHERE status='pending' AND kind=2 ORDER BY id LIMIT 50""").fetchall()
+        pending = [dict(id=i,player=p,at=a,method=m,amount=float(n)) for i,p,a,m,n in queue]
+        return dict(wallet=wallet[0] if wallet else "",pending=pending,players=count,invited=invited,deposits=totals.get(1,0),
                     withdrawals=totals.get(2,0),profile=profile,logs=logs),200,{"Cache-Control":"no-store"}
 
 @app.post("/game")
@@ -170,7 +222,7 @@ def game():
             if not deposit and n>st["bal"]:
                 return {},400
             st["bal"] += n if deposit else -n
-            db.execute("INSERT INTO tidefleet.transfers(player,at_ms,kind,method,amount) VALUES(%s,%s,%s,%s,%s)",(uid,now,1 if deposit else 2,method,n))
+            db.execute("INSERT INTO tidefleet.transfers(player,at_ms,kind,method,amount,status) VALUES(%s,%s,%s,%s,%s,%s)",(uid,now,1 if deposit else 2,method,n,"recorded" if deposit else "pending"))
             if deposit:
                 db.execute("UPDATE tidefleet.players SET deposits=deposits+%s WHERE id=%s",(n,uid))
                 if parent:
@@ -181,7 +233,7 @@ def game():
         st["version"] += int(action!="read")
         db.execute("UPDATE tidefleet.players SET state=%s,rewards=%s WHERE id=%s",(Jsonb(st),ref,uid))
         friends=[dict(id=i,date=d.isoformat(),n=float(v)) for i,(d,v) in enumerate(db.execute("SELECT joined,deposits FROM tidefleet.players WHERE parent=%s ORDER BY joined,id",(uid,)),1)]
-        logs=[dict(at=a,tab=k,i=m,n=float(v)) for a,k,m,v in db.execute("SELECT at_ms,kind,method,amount FROM tidefleet.transfers WHERE player=%s ORDER BY id DESC LIMIT 100",(uid,))]
+        logs=[dict(at=a,tab=k,i=m,n=float(v),status=status) for a,k,m,v,status in db.execute("SELECT at_ms,kind,method,amount,status FROM tidefleet.transfers WHERE player=%s ORDER BY id DESC LIMIT 100",(uid,))]
         return dict(**st,admin=can_view_admin(db,uid,body["auth"]),bot=username,ref=float(ref),friends=friends,logs=logs)
 
 def telegram(method, **kwargs):

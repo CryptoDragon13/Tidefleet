@@ -23,3 +23,15 @@ CREATE TABLE IF NOT EXISTS tidefleet.admins (
  player bigint PRIMARY KEY REFERENCES tidefleet.players(id) ON DELETE CASCADE
 );
 REVOKE ALL ON tidefleet.admins FROM PUBLIC;
+CREATE TABLE IF NOT EXISTS tidefleet.wallet_settings (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+ address varchar(48) NOT NULL CHECK(length(address)=48),
+ updated_by bigint NOT NULL REFERENCES tidefleet.players(id),
+ updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE tidefleet.transfers
+ ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'recorded' CHECK(status IN ('recorded','pending','approved','rejected')),
+ ADD COLUMN IF NOT EXISTS reviewed_by bigint REFERENCES tidefleet.players(id),
+ ADD COLUMN IF NOT EXISTS reviewed_at timestamptz;
+CREATE INDEX IF NOT EXISTS pending_withdrawal_idx ON tidefleet.transfers(id) WHERE status='pending';
+REVOKE ALL ON tidefleet.wallet_settings FROM PUBLIC;

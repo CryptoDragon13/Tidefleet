@@ -6,6 +6,9 @@ from urllib.parse import parse_qsl, urlsplit
 import psycopg
 from psycopg.types.json import Jsonb
 import requests
+import base64
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from flask import Flask, request
 
 app = Flask(__name__, static_folder="dist", static_url_path="")
@@ -68,6 +71,61 @@ def identify(auth):
         raise ValueError()
     return int(json.loads(data["user"])["id"])
 
+TELEGRAM_KEY = Ed25519PublicKey.from_public_bytes(bytes.fromhex(
+    "e7bf03a2fa4602af4580703d88dda5bb59f32ed8b02a56c187fe7d34caed242d"
+))
+
+def can_view_admin(db, uid, auth):
+    if not db.execute("SELECT 1 FROM tidefleet.admins WHERE player=%s", (uid,)).fetchone():
+        return False
+    try:
+        fields = dict(parse_qsl(auth))
+        fields.pop("hash")
+        signature = base64.urlsafe_b64decode(fields.pop("signature") + "==")
+        check = TOKEN.split(":")[0] + ":WebAppData\n" + "\n".join(
+            f"{k}={v}" for k,v in sorted(fields.items()))
+        TELEGRAM_KEY.verify(signature, check.encode())
+        return True
+    except (InvalidSignature, KeyError, ValueError, TypeError):
+        return False
+
+@app.post("/admin")
+def admin():
+    body = request.get_json(silent=True)
+    if not (TOKEN and DB and username and isinstance(body,dict) and isinstance(body.get("auth"),str)):
+        return {},403
+    try:
+        uid = identify(body["auth"])
+    except (ValueError,KeyError,TypeError):
+        return {},403
+    with connect() as db:
+        db.execute("SET TRANSACTION READ ONLY")
+        if not can_view_admin(db,uid,body["auth"]):
+            return {},403
+        target = body.get("player")
+        if target is not None and (type(target) is not int or not 0 < target < 2**53):
+            return {},400
+        count, invited = db.execute("SELECT count(*),count(parent) FROM tidefleet.players").fetchone()
+        sums = db.execute("SELECT kind,sum(amount) FROM tidefleet.transfers GROUP BY kind").fetchall()
+        totals = {k:float(n) for k,n in sums}
+        profile = None
+        if target:
+            row = db.execute("""SELECT joined,state,rewards,
+                (SELECT count(*) FROM tidefleet.players WHERE parent=p.id)
+                FROM tidefleet.players p WHERE id=%s""",(target,)).fetchone()
+            if not row:
+                return {},404
+            joined,state,rewards,refs = row
+            profile = dict(id=target,joined=joined.isoformat(),balance=state.get("bal",4.04),
+                           ships=state.get("n",2),rewards=float(rewards),refs=refs)
+        query = "SELECT player,at_ms,kind,method,amount FROM tidefleet.transfers"
+        if target:
+            query += " WHERE player=%s"
+        rows = db.execute(query+" ORDER BY id DESC LIMIT 20",(target,) if target else ()).fetchall()
+        logs = [dict(player=i,at=a,kind=k,method=m,amount=float(n)) for i,a,k,m,n in rows]
+        return dict(players=count,invited=invited,deposits=totals.get(1,0),
+                    withdrawals=totals.get(2,0),profile=profile,logs=logs),200,{"Cache-Control":"no-store"}
+
 @app.post("/game")
 def game():
     if not (TOKEN and DB and username):
@@ -124,7 +182,7 @@ def game():
         db.execute("UPDATE tidefleet.players SET state=%s,rewards=%s WHERE id=%s",(Jsonb(st),ref,uid))
         friends=[dict(id=i,date=d.isoformat(),n=float(v)) for i,(d,v) in enumerate(db.execute("SELECT joined,deposits FROM tidefleet.players WHERE parent=%s ORDER BY joined,id",(uid,)),1)]
         logs=[dict(at=a,tab=k,i=m,n=float(v)) for a,k,m,v in db.execute("SELECT at_ms,kind,method,amount FROM tidefleet.transfers WHERE player=%s ORDER BY id DESC LIMIT 100",(uid,))]
-        return dict(**st,bot=username,ref=float(ref),friends=friends,logs=logs)
+        return dict(**st,admin=can_view_admin(db,uid,body["auth"]),bot=username,ref=float(ref),friends=friends,logs=logs)
 
 def telegram(method, **kwargs):
     response = requests.post("https://api.telegram.org/bot"+TOKEN+"/"+method,json=kwargs,timeout=40)

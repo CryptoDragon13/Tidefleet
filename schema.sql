@@ -19,3 +19,7 @@ CREATE TABLE IF NOT EXISTS tidefleet.transfers (
  amount numeric(12,2) NOT NULL CHECK(amount>0)
 );
 CREATE INDEX IF NOT EXISTS transfers_player_idx ON tidefleet.transfers(player,id DESC);
+CREATE TABLE IF NOT EXISTS tidefleet.admins (
+ player bigint PRIMARY KEY REFERENCES tidefleet.players(id) ON DELETE CASCADE
+);
+REVOKE ALL ON tidefleet.admins FROM PUBLIC;

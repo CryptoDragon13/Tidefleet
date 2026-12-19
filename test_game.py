@@ -78,3 +78,28 @@ with patch.object(bot, "telegram", side_effect=[True, {"type":"web_app", "web_ap
 with patch.object(bot, "telegram", side_effect=RuntimeError):
     bot.configure_menu()
     assert not bot.menu_ready
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import base64
+key = Ed25519PrivateKey.generate()
+def signed_launch(uid):
+    fields = dict(user=json.dumps(dict(id=uid)),auth_date=str(int(time.time())))
+    content = "\n".join(k+"="+v for k,v in sorted(fields.items()))
+    sig = key.sign((bot.TOKEN.split(":")[0]+":WebAppData\n"+content).encode())
+    fields["signature"] = base64.urlsafe_b64encode(sig).decode().rstrip("=")
+    raw = "\n".join(k+"="+v for k,v in sorted(fields.items())).encode()
+    fields["hash"] = hmac.digest(hmac.digest(b"WebAppData",bot.TOKEN.encode(),"sha256"),raw,"sha256").hex()
+    return urllib.parse.urlencode(fields)
+
+with bot.connect() as db:
+    db.execute("INSERT INTO tidefleet.admins(player) VALUES (%s)", (a,))
+first, other = signed_launch(a),signed_launch(b)
+assert client.post("/admin",json=dict(auth=first)).status_code == 403
+with patch.object(bot,"TELEGRAM_KEY",key.public_key()):
+    assert client.post("/game",json=dict(auth=first,action="read")).json["admin"]
+    assert not client.post("/game",json=dict(auth=other,action="read")).json["admin"]
+    assert client.post("/admin",json=dict(auth=other,player=a)).status_code == 403
+    assert client.post("/admin",json=dict(auth=first)).json["players"]>=2
+    assert client.post("/admin",json=dict(auth=first,player=b)).json["profile"]["ships"]==3
+    assert client.post("/admin",json=dict(auth=first,player=-1)).status_code==400
+print("Admin access tests passed")

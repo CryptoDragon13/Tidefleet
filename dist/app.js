@@ -8,11 +8,34 @@ const icon=i=>'<svg viewBox="0 0 24 24"><path d="'+paths[i]+'"/></svg>',btn=(lab
 function toast(a){clearTimeout(timeout);$('#toast').textContent=a;$('#toast').hidden=false;timeout=setTimeout(()=>$('#toast').hidden=true,2700)}
 function show(title,body){dlg.innerHTML='<div class=row><h2>'+title+'</h2>'+btn('×','dlg.close()','close')+'</div>'+body;dlg.showModal()}
 function done(msg){dlg.close();s.bal=+s.bal.toFixed(6);save();render();toast(msg)}
+let adminRequest=0
+async function adminPage(player=null){
+ if(!live||!s.admin||tab!==4)return
+ const ticket=++adminRequest
+ page.innerHTML='<section><div class=row><h2>'+t('لوحة الإدارة','Administration')+'</h2>'+btn(t('الكل','Overview'),'adminPage()','gift')+'</div><form class=row onsubmit="event.preventDefault();adminPage(Number(this.elements.pid.value))"><input name=pid required type=text inputmode=numeric pattern="[0-9]{1,16}" placeholder="'+t('رقم اللاعب على تيليجرام','Telegram user ID')+'"><button>'+t('بحث','Search')+'</button></form><small>'+t('عرض فقط • الأرصدة بعملات اللعبة','Read only • Game coins')+'</small></section><div id=report></div>'
+ const report=$('#report')
+ if(player) $('input[name=pid]').value=player
+ report.textContent=t('جارٍ التحميل…','Loading…')
+ try{
+ const r=await fetch('/admin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth:tg.initData,player})})
+ if(ticket!==adminRequest||tab!==4)return
+ if(r.status===404){report.textContent=t('اللاعب غير مسجّل','Player not found');return}
+ if(r.status===403){s.admin=false;tab=0;render();toast(t('أعد فتح اللعبة من تيليجرام','Reopen from Telegram'));return}
+ if(!r.ok)throw Error()
+ const data=await r.json(),p=data.profile
+ const info=p?[[t('رقم اللاعب','Player ID'),p.id],[t('تاريخ الانضمام','Joined'),p.joined],[t('الرصيد','Balance'),fmt(p.balance)],[t('السفن','Ships'),p.ships],[t('الدعوات','Invites'),p.refs],[t('مكافآت غير مجمعة','Unclaimed rewards'),fmt(p.rewards)]]:
+ [[t('اللاعبون','Players'),data.players],[t('عن طريق دعوة','Referred players'),data.invited],[t('إجمالي الإيداع','Total deposits'),fmt(data.deposits)],[t('إجمالي السحب','Total withdrawals'),fmt(data.withdrawals)]]
+ report.innerHTML='<section class=logs>'+info.map(([k,v])=>'<div class=row>'+k+'<span dir=ltr>'+v+'</span></div>').join('')+'</section><section class=logs><h3>'+t('أحدث العمليات','Recent activity')+'</h3>'+(data.logs.map(x=>'<div class=row><small dir=ltr>'+new Date(x.at).toLocaleDateString('en-GB')+' · #'+x.player+'</small><span>'+(x.kind===1?t('إيداع','Deposit'):t('سحب','Withdrawal'))+' '+methods[x.method]+'</span>'+fmt(x.amount)+'</div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>'
+ }catch{report.textContent=t('تعذر تحميل البيانات. أعد المحاولة.','Unable to load data. Try again.')}
+}
+
 function render(){
 document.documentElement.dir=en?'ltr':'rtl';document.documentElement.lang=en?'en':'ar'
 $('header').innerHTML='<div class="group gold">'+icon(0)+'<h1>'+t('أسطول المدّ','Tidefleet')+'</h1></div><div class=group><span class=wallet>'+coin+' '+fmt(s.bal)+'</span>'+btn(en?'عربي':'EN','lang()')+'</div>'
 $('nav').innerHTML=t(['الميناء','إيداع','سحب','دعوات'],['Harbor','Deposit','Withdraw','Invite']).map((v,i)=>btn(icon(i+1)+v,'tab='+i+';render()',tab==i?'on':'')).join('')
 $('footer').textContent=t('الرصيد بعملات اللعبة','Balance in game coins')
+if(live&&s.admin)$('nav').innerHTML+=btn(icon(6)+t('الإدارة','Admin'),'tab=4;render()',tab===4?'on':'')
+if(tab===4)return adminPage()
 if(tab==3)return invites()
 if(tab)return wallet()
 page.innerHTML='<section class=hero style="direction:rtl"><div dir="'+(en?'ltr':'rtl')+'"><p>'+t('غنائم الأسطول','Fleet treasure')+'</p><strong id=count dir=ltr></strong><small>+ '+rate().toFixed(2)+' '+t('عملة يوميًا','coins per day')+'</small>'+btn(coin+t('اجمع الغنائم','Collect loot'),'collect()','cta')+'</div></section><div class="row heading"><h2>'+t('أسطولي','My fleet')+' <small dir=ltr>'+s.n+' / 12</small></h2>'+btn(icon(5)+(s.day==day()?t('تم الاستلام','Claimed'):t('كنز اليوم','Daily chest')),'gift()','gift',s.day==day())+'</div><div class=grid>'+price.map((p,i)=>'<article class="'+(i<s.n?'owned':i==s.n?'next':'')+'"><div class=row><span dir=ltr># '+String(i+1).padStart(2,'0')+'</span><span class="'+(i<s.n?'mint':'gold')+'">'+(i<s.n?t('في البحر','At sea'):i==s.n?t('متاحة','Available'):icon(6))+'</span></div>'+ship(i)+'<h3>'+nameOf(i)+'</h3><p>'+fmt(daily[i])+' '+t('عملة يوميًا','coins/day')+'</p>'+btn(i<s.n?t('تفاصيل','Details'):coin+' '+p+' '+t('شراء','Buy'),'details('+i+')',i==s.n?'cta':'')+'</article>').join('')+'</div>';tick()}

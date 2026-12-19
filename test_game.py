@@ -56,3 +56,14 @@ with bot.connect() as db, db.transaction(force_rollback=True), patch.object(bot,
         poll.assert_called_once()
     assert b"fake-token" not in client.get("/health").data
     print("Vault simulation passed")
+
+msg = {"chat":{"type":"private"}, "text":"/start", "from":{"id":a}}
+with patch.object(bot, "telegram") as api, patch.object(bot, "URL", ""):
+    bot.handle_message(msg)
+    assert api.call_count == 1 and "reply_markup" not in api.call_args.kwargs
+with patch.object(bot, "telegram") as api, patch.object(bot, "URL", "https://example.org"):
+    bot.handle_message(dict(msg, text="/start@test_bot"))
+    assert api.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"] == bot.URL
+    bot.handle_message(dict(msg, chat={"type":"group"}))
+    assert api.call_count == 1
+print("Telegram start tests passed with and without domain")

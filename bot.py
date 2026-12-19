@@ -2,7 +2,7 @@
 import os, time, json, threading, hmac
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 import psycopg
 from psycopg.types.json import Jsonb
 import requests
@@ -12,7 +12,17 @@ app = Flask(__name__, static_folder="dist", static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 16384
 TOKEN = ""
 DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
-URL = os.getenv("APP_URL") or ("https://" + DOMAIN if DOMAIN else "")
+def game_url():
+    for candidate in (os.getenv("APP_URL", "").strip(), "https://" + DOMAIN.strip()):
+        try:
+            parsed = urlsplit(candidate)
+            if parsed.scheme == "https" and parsed.hostname and not parsed.username and not any(c.isspace() for c in candidate):
+                return candidate
+        except ValueError:
+            continue
+    return ""
+
+URL = game_url()
 DB = os.getenv("DATABASE_URL")
 username = ""
 PRICES = [1,3,5,10,25,50,75,100,250,500,750,1000]
@@ -118,24 +128,38 @@ def game():
 def telegram(method, **kwargs):
     response = requests.post("https://api.telegram.org/bot"+TOKEN+"/"+method,json=kwargs,timeout=40)
     if not response.ok:
+        print(f"Telegram {method} HTTP {response.status_code}", flush=True)
         raise RuntimeError("Telegram returned HTTP "+str(response.status_code))
     return response.json()["result"]
 
+def handle_message(msg):
+    parts = (msg.get("text") or "").split()
+    if not parts or parts[0].lower() not in ("/start", "/start@" + username.lower()) or msg["chat"]["type"] != "private":
+        return
+    uid = msg["from"]["id"]
+    parent = int(parts[1]) if len(parts)==2 and parts[1].isdecimal() and len(parts[1])<=16 else None
+    try:
+        register(uid, parent)
+    except psycopg.Error:
+        print("Player registration failed", flush=True)
+        telegram("sendMessage", chat_id=uid, text="تعذّر تسجيل حسابك مؤقتًا. جرّب /start بعد دقيقة.")
+        return
+    if URL:
+        key = dict(text="⚓ افتح الميناء • Play", web_app=dict(url=URL))
+        telegram("sendMessage", chat_id=uid, text="أهلًا يا قبطان! اجمع الغنائم وطوّر أسطولك. كل العملات افتراضية.", reply_markup={"inline_keyboard":[[key]]})
+    else:
+        telegram("sendMessage", chat_id=uid, text="أهلًا يا قبطان! اتسجل حسابك. رابط اللعبة لسه قيد التجهيز، جرّب /start لاحقًا.")
+    print("Telegram start reply sent", flush=True)
+
+
 def listen():
     offset = 0
+    print("Telegram polling started", flush=True)
     while True:
         try:
             for u in telegram("getUpdates",offset=offset,timeout=25,allowed_updates=["message"]):
                 offset = u["update_id"]+1
-                msg = u.get("message",{})
-                parts = msg.get("text","").split()
-                if not parts or parts[0] != "/start" or msg["chat"]["type"] != "private":
-                    continue
-                uid = msg["from"]["id"]
-                parent = int(parts[1]) if len(parts)==2 and parts[1].isdecimal() and len(parts[1])<=16 else None
-                register(uid,parent)
-                key = dict(text="⚓ افتح الميناء • Play",web_app=dict(url=URL))
-                telegram("sendMessage",chat_id=uid,text="أهلًا يا قبطان! اجمع الغنائم وطوّر أسطولك. كل العملات افتراضية.",reply_markup={"inline_keyboard":[[key]]})
+                handle_message(u.get("message",{}))
         except Exception as error:
             print("Polling error",type(error).__name__,flush=True)
             time.sleep(5)
@@ -171,8 +195,7 @@ if __name__ == "__main__":
     from waitress import serve
     if DB:
         migrate()
-        if URL.startswith("https://"):
-            threading.Thread(target=start_bot,daemon=True).start()
-        else:
-            print("Waiting for HTTPS APP_URL or Railway public domain. Restart after setup.", flush=True)
+        if not URL:
+            print("Game link missing. Generate a Railway public domain and redeploy. Telegram text replies enabled.", flush=True)
+        threading.Thread(target=start_bot,daemon=True).start()
     serve(app,host="0.0.0.0",port=int(os.getenv("PORT","8080")))

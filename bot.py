@@ -51,7 +51,7 @@ def health():
                 db.execute("SELECT 1 FROM tidefleet.players LIMIT 1")
         except psycopg.Error:
             return dict(status="database unavailable"), 503
-    return dict(status="ok", mode="telegram" if username else "demo", menu_ready=menu_ready)
+    return dict(status="ok", mode="telegram" if username else "demo", menu_ready=menu_ready, deposit_test="sandbox")
 
 def register(uid, parent=None):
     with connect() as db:
@@ -322,6 +322,9 @@ def start_bot():
     threading.Thread(target=menu_worker, daemon=True).start()
     listen()
 
+
+import sandbox
+sandbox.install(app, connect, identify, can_view_admin, lambda: bool(TOKEN and username and DB))
 
 if __name__ == "__main__":
     from waitress import serve

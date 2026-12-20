@@ -35,3 +35,14 @@ ALTER TABLE tidefleet.transfers
  ADD COLUMN IF NOT EXISTS reviewed_at timestamptz;
 CREATE INDEX IF NOT EXISTS pending_withdrawal_idx ON tidefleet.transfers(id) WHERE status='pending';
 REVOKE ALL ON tidefleet.wallet_settings FROM PUBLIC;
+CREATE TABLE IF NOT EXISTS tidefleet.sandbox_payments (
+ order_id uuid PRIMARY KEY,
+ player bigint NOT NULL REFERENCES tidefleet.players(id),
+ currency text NOT NULL,
+ amount numeric(12,2) NOT NULL CHECK(amount BETWEEN 1 AND 10000),
+ payment_id text UNIQUE,
+ status text NOT NULL DEFAULT 'creating',
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sandbox_player_idx ON tidefleet.sandbox_payments(player,created_at DESC);
+REVOKE ALL ON tidefleet.sandbox_payments FROM PUBLIC;

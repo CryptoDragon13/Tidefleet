@@ -128,3 +128,38 @@ with patch.object(bot,"TELEGRAM_KEY",key.public_key()):
     assert decide(first,"rejected",rid).status_code==409
     assert run(b)["bal"]==held["bal"] and run(b)["logs"][0]["status"]=="approved"
 print("Manual review and public address tests passed")
+
+import sandbox
+from unittest.mock import Mock
+def np_call(action,auth=first,code="usdtton"):
+    return client.post("/sandbox",json=dict(action=action,auth=auth,code=code,amount=50))
+payment={}
+def fake_provider(method,url,**kw):
+    assert url.startswith("https://api-sandbox.nowpayments.io/v1/")
+    assert not kw["allow_redirects"]
+    if url.endswith("/currencies"):
+        data=dict(currencies=["btc","ton","usdtton","usdterc20"])
+    elif method=="POST":
+        payment.update(kw["json"],payment_id=4567,payment_status="finished")
+        data={"payment_id":4567}
+    else:
+        assert url.endswith("/payment/4567")
+        data=payment
+    return Mock(status_code=200,json=lambda:data)
+with patch.object(bot,"TELEGRAM_KEY",key.public_key()), patch.object(sandbox,"key_from_vault",return_value="") as key_store, patch.object(sandbox.requests,"request",side_effect=fake_provider):
+    assert np_call("list",other).status_code==403
+    assert np_call("list").json["error"]=="missing"
+    key_store.return_value="local-test"
+    assert np_call("list").json["codes"]==["ton","usdtton","btc"]
+    assert np_call("create",code="eth").status_code==400
+    previous=run(a)["bal"]
+    assert np_call("create").json["total"]==0
+    assert np_call("create").status_code==429
+    payment["price_amount"]=51
+    assert np_call("check").json["error"]=="mismatch"
+    payment.update(price_amount="50.00",payment_status="confirmed")
+    assert np_call("check").json["total"]==0
+    payment["payment_status"]="finished"
+    assert np_call("check").json["total"]==50
+    assert np_call("check").json["total"]==50 and run(a)["bal"]==previous
+print("Sandbox deposit isolation, currency filter and duplicate checks passed")

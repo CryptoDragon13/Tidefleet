@@ -90,8 +90,51 @@ function claim(){if(live)return sync('gift');if(s.day==day())return;s.day=day();
 function details(i){show(nameOf(i),ship(i)+'<p>'+t('السعر ','Price ')+fmt(price[i])+'</p><p>'+t('الإنتاج اليومي ','Daily output ')+fmt(daily[i])+' ('+Math.round(daily[i]/price[i]*100)+'%)</p><p>'+t('إنتاج ٣٠ يومًا ','30-day output ')+fmt(30*daily[i])+'</p>'+(i<s.n?t('ضمن أسطولك','Already owned'):i>s.n?t('اشترِ أولًا سفينة ','First buy ')+nameOf(i-1):s.bal<price[i]?btn(t('إيداع عملات اللعبة','Deposit game coins'),'dlg.close();tab=1;render()','cta'):btn(t('تأكيد الشراء','Confirm purchase'),'buy('+i+')','cta')))}
 function buy(i){if(live)return sync('buy',i);if(i!=s.n||s.bal<price[i])return;s.pool=pool();s.at=tm();s.n++;s.bal-=price[i];done(t('انضمّت السفينة لأسطولك','Ship joined your fleet'))}
 const methods=['GRAM','USDT'],min=()=>tab==1?1:3
+const npLabels={ton:'TON',gram:'GRAM · TON',usdtton:'USDT · TON',btc:'BTC',eth:'ETH',ltc:'LTC'}
+let npTimer, npCodes=[], npBusy=false
+function npStart(){
+ if(!live||!s.admin||tab!==1)return
+ page.insertAdjacentHTML('afterbegin','<section><div class=row><h3 dir=ltr>NOWPayments · Sandbox</h3>'+btn(t('تحديث','Refresh'),"npLoad('list')",'gift')+'</div><p>'+t('للإدارة فقط. لا ترسل أموالًا. رصيد الاختبار منفصل عن اللعبة والسحب.','Admin only. Do not send funds. Test credits are separate from game coins and withdrawals.')+'</p><div id=npBox></div><small class=gold id=npMsg></small></section>')
+ npLoad('list')
+}
+async function npLoad(action,code,amount,attempt=0){
+ const box=$('#npBox'),msg=$('#npMsg')
+ if(!box||!s.admin||tab!==1)return
+ if(npBusy){if(action==='list')setTimeout(()=>npLoad('list'),500);return}
+ clearTimeout(npTimer)
+ npBusy=true
+ msg.textContent=t('جارٍ الاتصال…','Connecting…')
+ try{
+ const r=await fetch('/sandbox',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth:tg.initData,action,code,amount})})
+ const data=await r.json()
+ if(box!==$('#npBox'))return
+ if(!r.ok){
+ const messages={
+ missing:t('احفظ مفتاح الاختبار باسم NOWPAYMENTS_SANDBOX_API_KEY في Vault ثم اضغط تحديث.','Save NOWPAYMENTS_SANDBOX_API_KEY in Vault, then refresh.'),
+ key:t('تحقق من مفتاح Sandbox في Vault.','Check your Sandbox API key.'),
+ slow:t('انتظر ٢٠ ثانية بين الطلبات.','Wait 20 seconds between requests.'),
+ mismatch:t('بيانات الدفع غير متطابقة. لم يُضف رصيد.','Payment mismatch. No credit applied.'),
+ provider:t('تعذر إتمام الطلب. تحقق من الحد الأدنى وتوفر العملة ثم حدّث الصفحة.','Request failed. Check minimum and currency availability, then refresh.')}
+ msg.textContent=messages[data.error]||t('تعذر الاتصال. أعد فتح اللعبة.','Connection failed. Reopen the app.')
+ return
+ }
+ msg.textContent=''
+ if(data.codes)npCodes=data.codes
+ const states={waiting:t('انتظار','Waiting'),creating:t('إنشاء','Creating'),confirming:t('قيد التأكيد','Confirming'),confirmed:t('مؤكد','Confirmed'),sending:t('قيد المعالجة','Processing'),partially_paid:t('جزئي','Partial'),finished:t('مكتمل','Finished'),failed:t('فشل','Failed'),expired:t('منتهي','Expired'),refunded:t('مسترد','Refunded')}
+ const active=data.orders.some(x=>!['finished','expired','failed','refunded'].includes(x.status))
+ if(action!=='check'||!$('#npHistory')){
+ box.innerHTML='<form class=stack onsubmit="event.preventDefault();npLoad(\'create\',this.elements.asset.value,Number(this.elements.n.value))"><label>'+t('عملة الإيداع','Deposit asset')+'<select style="display:block;width:100%;background:#10283a;border:1px solid #31566b;border-radius:10px;padding:12px;color:white;font-size:16px;margin-top:6px" name=asset dir=ltr>'+npCodes.map(c=>'<option value="'+c+'">'+npLabels[c]+'</option>').join('')+'</select></label><label>'+t('قيمة الاختبار بالدولار','Test amount in USD')+'<input name=n type=number min=1 max=10000 step=.01 required value="50"></label><button class=cta '+(npCodes.length?'':'disabled')+'>'+t('اختبار الإيداع','Test deposit')+'</button></form><p>'+t('القائمة تعرض العملات المتاحة لحساب الاختبار فقط.','Only available Sandbox assets are listed.')+'</p><div class=logs id=npHistory></div>'
+ if(code)box.querySelector('select').value=code
+ }
+ $('#npHistory').innerHTML='<div class=row>'+t('رصيد الاختبار','Sandbox balance')+fmt(data.total)+'</div>'+data.orders.map(x=>'<div class=row><small>'+new Date(x.date).toLocaleString()+'</small><span dir=ltr>'+npLabels[x.code]+'</span>'+fmt(x.amount)+'<span class=mint>'+states[x.status]+'</span></div>').join('')
+ if(active&&attempt<30)npTimer=setTimeout(()=>npLoad('check',null,null,attempt+1),10000)
+ if(active&&attempt>=30)msg.textContent=t('اضغط تحديث لمتابعة الطلب.','Refresh to continue checking.')
+ }catch{msg.textContent=t('تعذر الاتصال. اضغط تحديث.','Unable to connect. Refresh to retry.')}
+ finally{npBusy=false}
+}
+
 function wallet(){let logs=s.logs.filter(x=>x.tab==tab)
-page.innerHTML='<section><h2>'+t(tab==1?'إيداع عملات اللعبة':'سحب عملات اللعبة',tab==1?'Deposit game coins':'Withdraw game coins')+'</h2><p>'+t('العمليات داخل اللعبة فقط. التحويلات المالية غير متاحة حاليًا.','In-game coins only. Money transfers are currently unavailable.')+'</p>'+methods.map((m,i)=>btn('<span class=group><span class=badge style="background:'+(i?'#0e9988':'#1685ce')+'">'+(i?'₮':'◇')+'</span><span dir=ltr>'+m+' · TON</span></span><small>'+t('الحد الأدنى ','Minimum ')+min()+'</small>','pay('+i+')','method')).join('')+'</section><section class=logs><h3>'+t('سجل العمليات','History')+'</h3>'+(live?btn(t('تحديث','Refresh'),'sync()','gift'):'')+(logs.map(x=>'<div class=row><small>'+new Date(x.at).toLocaleDateString('en-GB')+'</small>'+methods[x.i]+fmt(x.n)+'<span class=mint>'+operationStatus(x.status)+'</span></div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>'}
+page.innerHTML='<section><h2>'+t(tab==1?'إيداع عملات اللعبة':'سحب عملات اللعبة',tab==1?'Deposit game coins':'Withdraw game coins')+'</h2><p>'+t('العمليات داخل اللعبة فقط. التحويلات المالية غير متاحة حاليًا.','In-game coins only. Money transfers are currently unavailable.')+'</p>'+methods.map((m,i)=>btn('<span class=group><span class=badge style="background:'+(i?'#0e9988':'#1685ce')+'">'+(i?'₮':'◇')+'</span><span dir=ltr>'+m+' · TON</span></span><small>'+t('الحد الأدنى ','Minimum ')+min()+'</small>','pay('+i+')','method')).join('')+'</section><section class=logs><h3>'+t('سجل العمليات','History')+'</h3>'+(live?btn(t('تحديث','Refresh'),'sync()','gift'):'')+(logs.map(x=>'<div class=row><small>'+new Date(x.at).toLocaleDateString('en-GB')+'</small>'+methods[x.i]+fmt(x.n)+'<span class=mint>'+operationStatus(x.status)+'</span></div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>';npStart()}
 function pay(i){show(methods[i]+' · TON','<p>'+t('يتغيّر رصيد اللعبة فقط، ولا تُنقل أموال من المحفظة أو إليها. الحد الأدنى ','Only your game balance changes. No funds move to or from a wallet. Minimum ')+min()+'</p><form onsubmit="event.preventDefault();transfer('+i+')"><label>'+t('عدد العملات','Coins')+'<input id=amt type=number min='+min()+' max=10000 step=.01 required value='+min()+'></label>'+(live&&tab===2?'<p>'+t('يُحجز المبلغ لحين مراجعة الإدارة ويعود لرصيدك عند الرفض.','Coins are reserved pending review and refunded if rejected.')+'</p>':'')+'<p class=gold id=err></p><button class=cta>'+(live&&tab===2?t('إرسال طلب سحب','Request withdrawal'):t('تأكيد تعديل رصيد اللعبة','Confirm game balance change'))+'</button></form>')}
 function transfer(i){let n=+$('#amt').value;if(tab==2&&n>s.bal)return $('#err').textContent=t('الرصيد غير كافٍ','Insufficient coins');if(live)return sync(tab==1?'deposit':'withdraw',n,i);s.bal+=tab==1?n:-n;s.logs.unshift({at:tm(),tab,n,i});done(t('تم تحديث رصيد اللعبة','Game balance updated'));setTimeout(()=>{if(tab==1||tab==2)wallet()},5100)}
 let bot='',busy=false

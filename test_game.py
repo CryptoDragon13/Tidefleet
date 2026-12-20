@@ -163,3 +163,32 @@ with patch.object(bot,"TELEGRAM_KEY",key.public_key()), patch.object(sandbox,"ke
     assert np_call("check").json["total"]==50
     assert np_call("check").json["total"]==50 and run(a)["bal"]==previous
 print("Sandbox deposit isolation, currency filter and duplicate checks passed")
+
+def lookup(auth=first,pid="4567"):
+    return client.post("/admin/payment-status",json=dict(auth=auth,payment_id=pid))
+
+with patch.object(bot,"TELEGRAM_KEY",key.public_key()), patch.object(bot,"payment_key",return_value="") as store, patch.object(bot.requests,"get") as get:
+    previous=run(a)["bal"]
+    assert lookup(other).status_code==403
+    assert lookup(pid="../payment").status_code==400
+    store.assert_not_called()
+    assert lookup().json["error"]=="missing"
+    get.assert_not_called()
+    store.return_value="mock-key"
+    response=get.return_value
+    response.status_code=200
+    data=dict(payment_id=4567,payment_status="partially_paid",pay_currency="ton",pay_amount="2",actually_paid="0.25",pay_address="private")
+    response.json.return_value=data
+    result=lookup()
+    get.assert_called_once_with("https://api.nowpayments.io/v1/payment/4567",headers={"x-api-key":"mock-key"},timeout=(4,10),allow_redirects=False)
+    assert result.json==dict(payment_id="4567",status="partially_paid",currency="TON",pay_amount="2",actually_paid="0.25")
+    assert result.headers["Cache-Control"]=="no-store"
+    data.update(payment_status="finished",actually_paid="2")
+    assert lookup().json["status"]=="finished"
+    data.update(payment_id=789)
+    assert lookup().status_code==502
+    response.status_code=302
+    assert lookup().status_code==502
+    get.side_effect=bot.requests.Timeout()
+    assert lookup().status_code==502 and run(a)["bal"]==previous
+print("Read-only merchant payment lookup tests passed")

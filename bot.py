@@ -51,7 +51,7 @@ def health():
                 db.execute("SELECT 1 FROM tidefleet.players LIMIT 1")
         except psycopg.Error:
             return dict(status="database unavailable"), 503
-    return dict(status="ok", mode="telegram" if username else "demo", menu_ready=menu_ready, deposit_test="sandbox")
+    return dict(status="ok", mode="telegram" if username else "demo", menu_ready=menu_ready, deposit_test="sandbox", payment_lookup="read_only")
 
 def register(uid, parent=None):
     with connect() as db:
@@ -98,6 +98,67 @@ def valid_address(value):
     return (raw[0] in (17,81) and raw[1]==0 and
             binascii.crc_hqx(raw[:-2],0)==int.from_bytes(raw[-2:],"big"))
 
+
+def payment_key(db):
+    row = db.execute("SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name='NOWPAYMENTS_API_KEY'").fetchone()
+    return row[0].strip() if row else ""
+
+@app.post("/admin/payment-status")
+def payment_status():
+    import re
+    from decimal import Decimal
+    body = request.get_json(silent=True)
+    if not (TOKEN and DB and username and isinstance(body,dict) and isinstance(body.get("auth"),str)):
+        return {},403
+    try:
+        uid = identify(body["auth"])
+    except (ValueError,KeyError,TypeError):
+        return {},403
+    pid = body.get("payment_id")
+    try:
+        with connect() as db:
+            db.execute("SET TRANSACTION READ ONLY")
+            if not can_view_admin(db,uid,body["auth"]):
+                return {},403
+            if not isinstance(pid,str) or not re.fullmatch("[1-9][0-9]{0,39}",pid):
+                return {},400
+            secret = payment_key(db)
+    except psycopg.Error:
+        return dict(error="storage"),503
+    if not secret:
+        return dict(error="missing"),503
+    try:
+        r = requests.get("https://api.nowpayments.io/v1/payment/"+pid,
+                         headers={"x-api-key":secret},timeout=(4,10),allow_redirects=False)
+        if r.status_code in (401,403):
+            return dict(error="key"),502
+        if r.status_code in (404,429):
+            return {},r.status_code
+        if r.status_code != 200:
+            return {},502
+        data = r.json(parse_float=Decimal)
+        if not isinstance(data,dict) or str(data.get("payment_id")) != pid:
+            return {},502
+        status = data.get("payment_status")
+        if status not in ("waiting","confirming","confirmed","sending","partially_paid","finished","failed","refunded","expired"):
+            return {},502
+        currency = data.get("pay_currency")
+        if not isinstance(currency,str) or not re.fullmatch("[a-zA-Z0-9_-]{1,32}",currency):
+            return {},502
+        result = dict(payment_id=pid,status=status,currency=currency.upper())
+        for field in ("pay_amount","actually_paid"):
+            value = data.get(field)
+            if value is None and field=="actually_paid":
+                result[field] = None
+                continue
+            if isinstance(value,Decimal) and value.is_finite() and -40 <= value.as_tuple().exponent <= 40:
+                value = format(value,"f")
+            if not re.fullmatch(r"[0-9]{1,40}(?:\.[0-9]{1,40})?",str(value)):
+                return {},502
+            result[field] = str(value)
+        return result,200,{"Cache-Control":"no-store"}
+    except (requests.RequestException,ValueError):
+        return {},502
 
 @app.post("/admin/review")
 def review():

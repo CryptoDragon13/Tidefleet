@@ -50,6 +50,26 @@ async function submitReview(){
  finally{reviewBusy=false}
 }
 
+function paymentLookupPanel(){
+ return '<section><h3>NOWPayments · '+t('استعلام عن دفعة','Payment lookup')+'</h3><p>'+t('للعرض فقط. الاستعلام لا يغيّر رصيد اللعبة.','Read only. This never changes game balances.')+'</p><form onsubmit="event.preventDefault();lookupPayment(this)"><input required dir=ltr inputmode=numeric name=pid maxlength=40 pattern="[1-9][0-9]{0,39}" placeholder="Payment ID" aria-label="Payment ID"><button class=gift>'+t('استعلام','Check status')+'</button></form><p role=status style="white-space:pre-line;overflow-wrap:anywhere"></p></section>'
+}
+async function lookupPayment(form){
+ if(!live||!s.admin)return
+ const output=form.nextElementSibling,field=form.elements.pid,button=form.querySelector('button')
+ button.disabled=field.disabled=true
+ output.textContent=t('جاري الاستعلام…','Checking…')
+ try{
+  const response=await fetch('/admin/payment-status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth:tg.initData,payment_id:field.value})})
+  const d=await response.json()
+  if(!response.ok){
+   output.textContent=({missing:t('أضف NOWPAYMENTS_API_KEY في Supabase Vault','Add NOWPAYMENTS_API_KEY in Supabase Vault'),key:t('راجع مفتاح الربط وصلاحياته','Check API key and permissions'),403:t('أعد فتح التطبيق بحساب الأدمن','Reopen as administrator'),404:t('الدفعة غير موجودة لهذا المفتاح','Payment not found for this key'),429:t('طلبات كثيرة، حاول لاحقًا','Too many requests. Retry later')})[d.error||response.status]||t('تعذّر التحقق من الدفعة','Could not verify payment')
+   return
+  }
+  const ar={waiting:'بانتظار الدفع',confirming:'جارٍ التأكيد',confirmed:'تم التأكيد',sending:'جارٍ الإرسال',partially_paid:'دفع جزئي',finished:'مكتملة',failed:'فشلت',refunded:'مستردة',expired:'انتهت المهلة'}
+  output.textContent=['#'+d.payment_id+' · '+(en?d.status:ar[d.status]),t('المطلوب ','Requested ')+d.pay_amount+' '+d.currency,t('المدفوع ','Paid ')+(d.actually_paid===null?'—':d.actually_paid+' '+d.currency)].join('\n')
+ }catch{output.textContent=t('تعذّر الاتصال، حاول مجددًا','Connection failed. Retry.')}
+ finally{button.disabled=field.disabled=false}
+}
 let adminRequest=0
 async function adminPage(player=null){
  if(!live||!s.admin||tab!==4)return
@@ -67,7 +87,7 @@ async function adminPage(player=null){
  const data=await r.json(),p=data.profile
  const info=p?[[t('رقم اللاعب','Player ID'),p.id],[t('تاريخ الانضمام','Joined'),p.joined],[t('الرصيد','Balance'),fmt(p.balance)],[t('السفن','Ships'),p.ships],[t('الدعوات','Invites'),p.refs],[t('مكافآت غير مجمعة','Unclaimed rewards'),fmt(p.rewards)]]:
  [[t('اللاعبون','Players'),data.players],[t('عن طريق دعوة','Referred players'),data.invited],[t('إجمالي الإيداع','Total deposits'),fmt(data.deposits)],[t('إجمالي السحب','Total withdrawals'),fmt(data.withdrawals)]]
- report.innerHTML=(p?'':reviewPanel(data))+'<section class=logs>'+info.map(([k,v])=>'<div class=row>'+k+'<span dir=ltr>'+v+'</span></div>').join('')+'</section><section class=logs><h3>'+t('أحدث العمليات','Recent activity')+'</h3>'+(data.logs.map(x=>'<div class=row><small dir=ltr>'+new Date(x.at).toLocaleDateString('en-GB')+' · #'+x.player+'</small><span>'+(x.kind===1?t('إيداع','Deposit'):t('سحب','Withdrawal'))+' '+methods[x.method]+' · '+operationStatus(x.status)+'</span>'+fmt(x.amount)+'</div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>'
+ report.innerHTML=(p?'':paymentLookupPanel()+reviewPanel(data))+'<section class=logs>'+info.map(([k,v])=>'<div class=row>'+k+'<span dir=ltr>'+v+'</span></div>').join('')+'</section><section class=logs><h3>'+t('أحدث العمليات','Recent activity')+'</h3>'+(data.logs.map(x=>'<div class=row><small dir=ltr>'+new Date(x.at).toLocaleDateString('en-GB')+' · #'+x.player+'</small><span>'+(x.kind===1?t('إيداع','Deposit'):t('سحب','Withdrawal'))+' '+methods[x.method]+' · '+operationStatus(x.status)+'</span>'+fmt(x.amount)+'</div>').join('')||'<p>'+t('لا توجد عمليات بعد','No activity yet')+'</p>')+'</section>'
  if(!p)$('#publicWallet').value=data.wallet||''
  }catch{report.textContent=t('تعذر تحميل البيانات. أعد المحاولة.','Unable to load data. Try again.')}
 }

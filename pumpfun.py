@@ -17,6 +17,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -222,17 +223,39 @@ class PumpTrader:
             self._seen = storage.get("pump:seen", {}) or {}
         return self._seen
 
+    def _day_start(self) -> float:
+        """Midnight of today in the owner's time zone (display_tz), as a Unix time."""
+        try:
+            tz = ZoneInfo(self.e.cfg.get("display_tz") or "UTC")
+        except Exception:
+            tz = timezone.utc
+        return datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
     def day_pnl(self, mode: str | None = None) -> float:
+        """Today's closed result in SOL (owner's day), from the trade journal. Cached a minute."""
         mode = mode or self.mode
-        if mode not in self._day:
-            self._day[mode] = storage.get(f"pump:day:{mode}") or {}
-        d = self._day[mode]
-        return float(d.get("pnl", 0)) if d.get("date") == datetime.now(timezone.utc).strftime("%Y-%m-%d") else 0.0
+        hit = self._day.get(mode)
+        if hit and time.time() - hit[0] < 60:
+            return hit[1]
+        start, total = self._day_start(), 0.0
+        try:
+            rows = storage.closed_trades(300, f"pump_{mode}")
+        except Exception:
+            return hit[1] if hit else 0.0
+        for t in rows:
+            ts = t.get("ts")
+            if ts is None and t.get("at"):
+                try:
+                    ts = datetime.fromisoformat(str(t["at"])).timestamp()
+                except ValueError:
+                    ts = None
+            if ts is not None and ts >= start and t.get("pnl_sol") is not None:
+                total += float(t["pnl_sol"])
+        self._day[mode] = (time.time(), total)
+        return total
 
     def _add_day_pnl(self, mode: str, pnl: float):
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        self._day[mode] = {"date": today, "pnl": self.day_pnl(mode) + pnl}
-        storage.put(f"pump:day:{mode}", self._day[mode])
+        self._day.pop(mode, None)                     # the journal has it; re-read next time
 
     def leaders(self) -> list[str]:
         out, me = [], self._addr
@@ -851,7 +874,7 @@ class PumpTrader:
             log.info("pump %s sell %s (%s) %s pnl %+.5f SOL", mode, pos["symbol"], short(mint), reason, pnl)
             storage.log_trade(f"pump_{mode}", pos["symbol"], "sell", reason,
                               {"mint": mint, "sol": proceeds, "pnl_sol": pnl, "pct": pct, "sig": sig,
-                               "source": "pump"})
+                               "source": "pump", "ts": time.time()})
             tag = "🧪 " if mode == "paper" else ""
             text = (f"{tag}🐸 بعت {pos['symbol']} ({EXIT_LABEL.get(reason, reason)})\n"
                     f"{'✅' if pnl >= 0 else '🔻'} {pnl:+.4f} SOL ({pct:+.0f}%)"

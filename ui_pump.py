@@ -295,6 +295,9 @@ class PumpUI:
              (mk(ml, 1.0, "1 SOL"), "s:pump.min_leader_buy_sol:1.0")],
             [(mk(ag, 1, "👥 محفظة 1"), "s:pump.min_wallets_agree:1"), (mk(ag, 2, "2"), "s:pump.min_wallets_agree:2"),
              (mk(ag, 3, "3"), "s:pump.min_wallets_agree:3")],
+            [(mk(c["daily_loss_trades"], 2, "🛑 وقف يومي: 2"), "s:pump.daily_loss_trades:2"),
+             (mk(c["daily_loss_trades"], 4, "4"), "s:pump.daily_loss_trades:4"),
+             (mk(c["daily_loss_trades"], 6, "6 صفقات"), "s:pump.daily_loss_trades:6")],
             [(f"🚪 بيع مع المحفظة {'✅' if c.get('sell_with_leader', True) else '⬜'}", "s:pump.sell_with_leader:t")],
             [("🐸 pump.fun", "f:home")],
         ]

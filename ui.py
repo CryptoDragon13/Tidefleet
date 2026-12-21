@@ -45,6 +45,7 @@ SETTING_TYPES = {
     "pump.enabled": bool, "pump.buy_sol": float, "pump.take_profit_pct": int, "pump.stop_loss_pct": int,
     "pump.max_positions": int, "pump.min_leader_buy_sol": float, "pump.min_wallets_agree": int,
     "pump.sell_with_leader": bool, "pump.auto.enabled": bool, "pump.size_pct": int,
+    "pump.daily_loss_trades": int,
 }
 EVENT_LABEL = {"OPEN": "🟢 فتح", "TP": "🎯 هدف", "SL": "🛑 وقف", "CLOSED": "🔔 اتقفلت",
                "MANUAL": "✋ قفل يدوي", "LEADERS_EXIT": "🐋 قفل مع المحافظ", "BACKUP_SL": "⚠️ حماية",

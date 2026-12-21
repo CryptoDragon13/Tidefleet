@@ -75,6 +75,17 @@ def _load(name: str) -> dict | None:
     return None
 
 
+def exists(env: str, venue: str) -> bool:
+    """True if a secret is already stored under this name. Raises if storage can't be read,
+    so a caller never overwrites a wallet key just because the database hiccuped."""
+    name = _name(env, venue)
+    if storage.DB:
+        with storage.connect() as db:
+            if db.execute("SELECT 1 FROM vault.secrets WHERE name=%s", (name,)).fetchone():
+                return True
+    return storage.get("secret:" + name) is not None
+
+
 def load_account(env: str, venue: str) -> dict | None:
     acct = _load(_name(env, venue))
     if acct is None:                     # older single-account format

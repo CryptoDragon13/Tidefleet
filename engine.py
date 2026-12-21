@@ -15,6 +15,7 @@ import evm
 import storage
 import secrets_store
 from copytrade import CopyTrader, base_to_hl_coin, hl_coin_to_base, short_addr
+from pumpfun import PumpTrader
 from exchange import (ENV_LABEL, NEEDS_PASSWORD, SUPPORTED, LiveBroker, Market,
                       PaperBroker, make_ccxt)
 from risk import RiskManager
@@ -34,7 +35,7 @@ class MainWalletKey(Exception):
 
 class AgentNotApproved(Exception):
     """The API wallet has not been authorized by a MetaMask wallet on Hyperliquid yet."""
-SOURCE_LABEL = {"analysis": "📐 تحليل", "copy": "🐋 نسخ", "manual": "✋ يدوي"}
+SOURCE_LABEL = {"analysis": "📐 تحليل", "copy": "🐋 نسخ", "manual": "✋ يدوي", "pump": "🐸 pump"}
 
 
 def deep_set(d: dict, path: str, value):
@@ -89,6 +90,7 @@ class Engine:
         self._cfg = self.build_cfg()
         self.risk = RiskManager(self)
         self.copy = CopyTrader(self)
+        self.pump = PumpTrader(self)
         self.connect()
 
     # ---------------- settings ----------------

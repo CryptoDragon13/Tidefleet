@@ -9,12 +9,14 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import evm
+import solana
 import storage
 from copytrade import short_addr
 from engine import SOURCE_LABEL, AgentNotApproved, MainWalletKey, fmt_price, fmt_signal
 from exchange import ENV_LABEL, NEEDS_PASSWORD, SUPPORTED
 from knowledge import KNOWLEDGE
 from telegram_bot import keyboard
+from ui_pump import PumpUI
 
 log = logging.getLogger("ui")
 ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -40,9 +42,14 @@ SETTING_TYPES = {
     "copy.require_ta_confirmation": bool, "copy.close_with_leaders": bool,
     "universe.crypto_only": bool, "exchange.id": str,
     "strategy.range_playbook": bool, "strategy.elder_veto": bool,
+    "pump.enabled": bool, "pump.buy_sol": float, "pump.take_profit_pct": int, "pump.stop_loss_pct": int,
+    "pump.max_positions": int, "pump.min_leader_buy_sol": float, "pump.min_wallets_agree": int,
+    "pump.sell_with_leader": bool,
 }
 EVENT_LABEL = {"OPEN": "🟢 فتح", "TP": "🎯 هدف", "SL": "🛑 وقف", "CLOSED": "🔔 اتقفلت",
-               "MANUAL": "✋ قفل يدوي", "LEADERS_EXIT": "🐋 قفل مع المحافظ", "BACKUP_SL": "⚠️ حماية"}
+               "MANUAL": "✋ قفل يدوي", "LEADERS_EXIT": "🐋 قفل مع المحافظ", "BACKUP_SL": "⚠️ حماية",
+               "LEADER": "🐋 المحفظة باعت", "TIME": "⏰ خلص الوقت", "GONE": "❔ مش في المحفظة"}
+MODE_LABEL = {**ENV_LABEL, "pump_paper": "🐸🧪 ورقي", "pump_live": "🐸💰 حقيقي"}
 
 
 def check(v) -> str:
@@ -53,7 +60,7 @@ def mark(cur, val, label) -> str:
     return ("✓ " if cur == val else "") + label
 
 
-class UI:
+class UI(PumpUI):
     def __init__(self, engine, tg):
         self.e, self.tg = engine, tg
         self.state = None
@@ -120,6 +127,12 @@ class UI:
                      f"نسخ المحافظ: {check(cfg['copy']['enabled'])} ({len(e.copy.wallets)} محفظة)")
         lines.append(f"آخر فحص للسوق: {self.t(e.status['last_scan'])} | "
                      f"آخر متابعة للمحافظ: {self.t(e.copy.last_poll)}")
+        pf = getattr(e, "pump", None)
+        if pf is not None:
+            pc = pf.cfg
+            lines.append(f"🐸 pump.fun: {'💰 حقيقي' if pf.mode == 'live' else '🧪 ورقي'} | "
+                         f"{len(pf.positions())} صفقة | {len(pf.leaders())} محفظة"
+                         + ("" if pc.get("enabled", True) else " | ⬜ متوقف"))
         if e.status.get("error"):
             lines.append(f"⚠️ {e.status['error']}")
         return "\n".join(lines)
@@ -128,7 +141,8 @@ class UI:
         return keyboard([
             [("📊 تحديث", "m:home"), ("📈 صفقاتي", "m:pos")],
             [("🔍 أفضل الفرص", "m:scan"), ("🧠 حلل عملة", "m:an")],
-            [("🐋 نسخ المحافظ", "m:copy"), ("⚙️ الإعدادات", "m:set")],
+            [("🐋 نسخ المحافظ", "m:copy"), ("🐸 pump.fun", "f:home")],
+            [("⚙️ الإعدادات", "m:set")],
             [("🔗 ربط المنصة", "m:con"), ("🧾 السجل", "m:hist")],
             [("🏆 الأداء", "m:perf"), ("📚 المعرفة", "m:know")],
             [("🧪 اختبار الاستراتيجية", "m:bt")],
@@ -324,6 +338,8 @@ class UI:
                                  "أو حوّل للورقي.", keyboard([[("🔗 ربط المنصة", "m:con")], [("🔙 رجوع", "m:set")]]), mid)
         value = (not bool(self._get(path))) if raw == "t" else typ(raw)
         self.e.set(path, value)
+        if path.startswith("pump."):
+            return (self.pump_home if path == "pump.enabled" else self.pump_settings)(mid)
         (self.copy_view if path.startswith("copy.") else self.settings_view)(mid)
 
     def change_mode(self, mode: str, mid, confirmed=False):
@@ -550,10 +566,12 @@ class UI:
             lines = ["🧾 آخر العمليات:"]
             for r in rows:
                 pnl = f" | {r['pnl']:+.2f}$" if r.get("pnl") is not None else ""
+                if r.get("pnl_sol") is not None:
+                    pnl = f" | {r['pnl_sol']:+.4f} SOL"
                 src = SOURCE_LABEL.get(r.get("source"), "")
                 rr = f" | {r['R']:+.2f}R" if r.get("R") is not None else ""
                 lines.append(f"{EVENT_LABEL.get(r['event'], r['event'])} {r['symbol'].split('/')[0]} "
-                             f"{r['side']} {src}{pnl}{rr} [{ENV_LABEL.get(r.get('mode'), r.get('mode'))}]")
+                             f"{r['side']} {src}{pnl}{rr} [{MODE_LABEL.get(r.get('mode'), r.get('mode'))}]")
             text = "\n".join(lines)
         self.show(text, keyboard([[("🔄 تحديث", "m:hist")], self.back()]), mid)
 
@@ -563,8 +581,8 @@ class UI:
         st = self.state
         if st and time.time() > st.get("expires", 0):
             self.state = st = None
-        if evm.looks_like_seed_phrase(text) or (evm.is_private_key(text) and not (
-                st and st["name"] in ("keys", "hl_key"))):
+        if evm.looks_like_seed_phrase(text) or solana.looks_like_secret(text) or (
+                evm.is_private_key(text) and not (st and st["name"] in ("keys", "hl_key"))):
             self.tg.delete(msg["chat"]["id"], msg["message_id"])
             return self.tg.send("🚨 مسحت رسالتك لأنها شكلها كلمات سرية أو مفتاح خاص لمحفظة.\n"
                                 "متبعتش الحاجات دي لأي حد ولا لأي بوت. ولو كانت بتاعة محفظة فيها فلوس "
@@ -586,6 +604,12 @@ class UI:
                 return self.do_analyze(text)
             if st["name"] == "wallet":
                 return self.on_wallet_input(text)
+            if st["name"] == "pump_wallet":
+                return self.pump_wallet_input(text)
+            if st["name"] == "pump_wd":
+                return self.pump_wd_input(text)
+            if st["name"] == "pump_key":
+                return self.pump_key_input(msg)
         self.state = None
         cmd = text.split()[0].split("@")[0].lower() if text else ""
         if cmd == "/positions":
@@ -620,6 +644,8 @@ class UI:
             return self.home(mid=mid)
         if p[0] == "s" and len(p) == 3:
             return self.on_setting(p[1], p[2], mid)
+        if p[0] == "f":
+            return self.pump_route(p, mid)
         if p[0] == "c" and len(p) >= 3:
             if p[1] == "x" and p[2] in SUPPORTED:
                 return self.choose_env(p[2], mid)

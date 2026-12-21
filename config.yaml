@@ -129,3 +129,39 @@ backtest:
 
 diagnostics:
   calibrate: false      # set true to log a real-data calibration at startup
+
+# pump.fun copy trading from the bot's own Solana wallet (🐸 in Telegram)
+pump:
+  enabled: true
+  mode: paper                # paper | live (live needs BOT_LIVE_CONFIRM + a button in Telegram)
+  wallets: []                # followed wallets, added from Telegram
+  max_wallets: 20
+  buy_sol: 0.05              # SOL per copied buy
+  min_leader_buy_sol: 0.5    # ignore smaller buys by the followed wallet (bait / dust)
+  min_wallets_agree: 1       # buy only when this many followed wallets bought the same token (15 min)
+  max_positions: 3
+  take_profit_pct: 100       # sell all at +100%
+  stop_loss_pct: 40          # sell all at -40%
+  max_hold_min: 240          # sell after 4 hours
+  sell_with_leader: true     # sell when the followed wallet sells half or more of its tokens
+  pump_only: true            # only tokens made on pump.fun (address ends with "pump")
+  max_signal_age_sec: 90     # don't copy a buy older than this
+  cooldown_min: 60           # don't buy the same token again within an hour
+  daily_loss_trades: 4       # stop new buys for the day after losing 4 x buy_sol
+  reserve_sol: 0.02          # always keep this much SOL for fees
+  slippage_pct: 15
+  priority_fee_sol: 0.0005
+  pool: auto
+  poll_sec: 10
+  price_check_sec: 15
+  paper_balance: 1.0
+  paper_cost_pct: 2.0        # estimated fees + slippage per side in paper mode
+  discovery:                 # auto-pick profitable wallets (needs a free Solana Tracker API key)
+    enabled: true
+    days: 7
+    min_trades: 20
+    min_win_rate: 50
+    max_single_token_pct: 50 # skip wallets whose profit came mostly from one lucky token
+    max_trades_per_day: 100  # skip bots
+    top: 10
+    refresh_hours: 12

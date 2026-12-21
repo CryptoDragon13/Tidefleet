@@ -4,6 +4,7 @@ Threads:
   main      market scan with the analysis engine every scan_interval_sec
   copy      follow the most profitable Hyperliquid wallets every poll_sec,
             and check stops / closed trades
+  pump      pump.fun copy trading from the bot's Solana wallet every pump.poll_sec
   telegram  button control panel
 
 Local:   python bot.py --scan-only
@@ -71,6 +72,15 @@ def copy_loop(engine: Engine):
         time.sleep(engine.cfg["copy"]["poll_sec"])
 
 
+def pump_loop(engine: Engine):
+    while True:
+        try:
+            engine.pump.cycle()
+        except Exception:
+            log.exception("pump cycle failed")
+        time.sleep(engine.cfg["pump"]["poll_sec"])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
@@ -105,6 +115,8 @@ def main():
     threading.Thread(target=engine.warm_up, daemon=True).start()
     threading.Thread(target=copy_loop, args=(engine,), daemon=True).start()
     threading.Thread(target=venue_check, daemon=True).start()
+    threading.Thread(target=pump_loop, args=(engine,), daemon=True).start()
+    threading.Thread(target=engine.pump.pipeline_check, daemon=True).start()
     if engine.cfg.get("diagnostics", {}).get("calibrate"):
         import diagnostics
         threading.Thread(target=diagnostics.calibrate, args=(engine.cfg,), daemon=True).start()

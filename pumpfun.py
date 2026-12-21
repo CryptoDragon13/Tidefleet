@@ -1,0 +1,666 @@
+"""pump.fun copy trading from a bot-owned Solana wallet.
+
+- The bot makes its own Solana wallet. Its private key is stored encrypted
+  (Supabase Vault) and is never shown. You send it only the SOL you want it to
+  trade, and withdrawals go only to the address you choose.
+- Every poll the bot reads the newest transactions of the wallets you follow
+  (Solana RPC) and finds token buys and sells paid in SOL.
+- A big enough buy of a pump.fun token by a followed wallet -> the bot buys a
+  fixed SOL amount through PumpPortal's Local API (the bot signs the trade itself).
+- Exit: the followed wallet sells, take profit, stop loss, or max holding time.
+- Every transaction is simulated before it is sent. A buy that would take more
+  SOL than the trade size allows is refused, which protects the wallet from a
+  wrong transaction coming back from the API.
+"""
+import logging
+import threading
+import time
+from collections import deque
+from datetime import datetime, timezone
+
+import requests
+
+import secrets_store
+import solana
+import storage
+
+log = logging.getLogger("pump")
+PORTAL = "https://pumpportal.fun/api/trade-local"
+DEX = "https://api.dexscreener.com/tokens/v1/solana/"
+DEX_BOOSTS = "https://api.dexscreener.com/token-boosts/top/v1"
+ST_LEADERBOARD = "https://data.solanatracker.io/v2/pnl/leaderboard/top"
+VENUE, ST_VENUE = "pumpfun", "solanatracker"
+L = solana.LAMPORTS
+EXIT_LABEL = {"TP": "🎯 هدف", "SL": "🛑 وقف", "LEADER": "🐋 المحفظة باعت", "TIME": "⏰ خلص الوقت",
+              "MANUAL": "✋ يدوي", "GONE": "❔ التوكن مش في المحفظة"}
+
+
+class TradeError(Exception):
+    pass
+
+
+def short(a: str | None) -> str:
+    return f"{a[:4]}…{a[-4:]}" if a and len(a) > 10 else (a or "-")
+
+
+def sol(x) -> str:
+    return f"{x:,.4f}" if x is not None else "-"
+
+
+class PumpTrader:
+    def __init__(self, engine, rpc=None, http=None):
+        self.e = engine
+        self.rpc = rpc or solana.RPC()
+        self.http = http or requests.Session()
+        self.lock = threading.RLock()
+        self.last_poll = None
+        self.error = None
+        self.disc_error = None
+        self.recent = deque(maxlen=12)            # latest followed-wallet trades and what the bot did
+        self._addr = None
+        self._addr_checked = 0.0
+        self._seed = None
+        self._seen = None
+        self._pos = {}
+        self._buys = {}                           # mint -> {leader: time} for the "wallets agree" rule
+        self._warned = {}
+        self._px = {}                             # mint -> last price in SOL
+        self._px_at = 0.0
+        self._disc = None
+
+    # ---------------- settings ----------------
+    @property
+    def cfg(self) -> dict:
+        return self.e.cfg["pump"]
+
+    @property
+    def mode(self) -> str:
+        return self.cfg.get("mode", "paper")
+
+    def _warn(self, key: str, text: str, every: float = 1800):
+        if time.time() - self._warned.get(key, 0) > every:
+            self._warned[key] = time.time()
+            self.e.notify(text)
+
+    # ---------------- bot wallet ----------------
+    def address(self) -> str | None:
+        if self._addr:
+            return self._addr
+        if time.time() - self._addr_checked < 60:
+            return None
+        self._addr_checked = time.time()
+        addr = storage.get("pump:address")
+        if not addr:                                 # recover the public address from the stored key
+            acct = secrets_store.load_account("live", VENUE)
+            if acct:
+                addr = solana.address(solana.import_secret(acct["secret"]))
+                storage.put("pump:address", addr)
+        self._addr = addr
+        return addr
+
+    def _key(self) -> bytes:
+        if self._seed is None:
+            acct = secrets_store.load_account("live", VENUE)
+            if not acct:
+                raise TradeError("مش لاقي مفتاح محفظة البوت في التخزين")
+            seed = solana.import_secret(acct["secret"])
+            if self.address() and solana.address(seed) != self.address():
+                raise TradeError("المفتاح المتخزن مش بتاع عنوان محفظة البوت")
+            self._seed = seed
+        return self._seed
+
+    def create_wallet(self) -> tuple[str, str]:
+        """Make the bot wallet once. Never replaces an existing key (that would lose its funds)."""
+        with self.lock:
+            self._addr_checked = 0
+            if self.address():
+                return self._addr, "existing"
+            if secrets_store.exists("live", VENUE):
+                raise TradeError("فيه مفتاح محفظة متخزن قبل كده ومش قادر أقراه، فمش هعمل واحدة جديدة فوقه.")
+            seed = solana.new_seed()
+            addr = solana.address(seed)
+            where = secrets_store.save_account("live", {"exchange": VENUE, "secret": solana.export_secret(seed),
+                                                        "address": addr})
+            back = secrets_store.load_account("live", VENUE)
+            if not back or solana.import_secret(back["secret"]) != seed:
+                raise TradeError("مقدرتش أتأكد إن المفتاح اتخزن صح، فماعملتش المحفظة.")
+            storage.put("pump:address", addr)
+            self._addr, self._seed = addr, seed
+            log.info("pump: bot wallet created (%s)", where)
+            return addr, where
+
+    def wallet_balance(self) -> float | None:
+        addr = self.address()
+        if not addr:
+            return None
+        return self.rpc.balance(addr) / L
+
+    def paper_balance(self) -> float:
+        return float(storage.get("pump:paper_balance", self.cfg.get("paper_balance", 1.0)))
+
+    # ---------------- state ----------------
+    def positions(self, mode: str | None = None) -> dict:
+        mode = mode or self.mode
+        if mode not in self._pos:
+            self._pos[mode] = storage.get(f"pump:pos:{mode}", {}) or {}
+        return self._pos[mode]
+
+    def _save_positions(self, mode: str):
+        storage.put(f"pump:pos:{mode}", self._pos.get(mode, {}))
+
+    def _seen_map(self) -> dict:
+        if self._seen is None:
+            self._seen = storage.get("pump:seen", {}) or {}
+        return self._seen
+
+    def day_pnl(self, mode: str | None = None) -> float:
+        d = storage.get(f"pump:day:{mode or self.mode}") or {}
+        return float(d.get("pnl", 0)) if d.get("date") == datetime.now(timezone.utc).strftime("%Y-%m-%d") else 0.0
+
+    def _add_day_pnl(self, mode: str, pnl: float):
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        storage.put(f"pump:day:{mode}", {"date": today, "pnl": self.day_pnl(mode) + pnl})
+
+    def leaders(self) -> list[str]:
+        out, me = [], self._addr
+        manual = [a for a in (self.cfg.get("wallets") or []) if solana.is_address(a)]
+        for a in manual + [d["wallet"] for d in self.discovered()]:
+            if a not in out and a != me:
+                out.append(a)
+        return out[: self.cfg.get("max_wallets", 20)]
+
+    # ---------------- market data ----------------
+    def token_info(self, mints: list[str]) -> dict:
+        """{mint: {price_sol, symbol, liq, mcap}} from DexScreener (pairs quoted in SOL)."""
+        out = {}
+        for i in range(0, len(mints), 30):
+            chunk = mints[i:i + 30]
+            try:
+                r = self.http.get(DEX + ",".join(chunk), timeout=15)
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+            except Exception as e:
+                log.info("dexscreener: %s", type(e).__name__)
+                continue
+            pairs = data if isinstance(data, list) else (data or {}).get("pairs") or []
+            for p in pairs:
+                base = (p.get("baseToken") or {}).get("address")
+                if base not in chunk or (p.get("quoteToken") or {}).get("address") != solana.WSOL:
+                    continue
+                try:
+                    price = float(p.get("priceNative") or 0)
+                except ValueError:
+                    continue
+                liq = float((p.get("liquidity") or {}).get("usd") or 0)
+                if price <= 0 or (base in out and out[base]["liq"] >= liq):
+                    continue
+                out[base] = {"price_sol": price, "symbol": (p.get("baseToken") or {}).get("symbol") or short(base),
+                             "liq": liq, "mcap": p.get("marketCap") or p.get("fdv")}
+        return out
+
+    # ---------------- wallet discovery (optional) ----------------
+    def discovered(self) -> list[dict]:
+        if self._disc is None:
+            self._disc = storage.get("pump:discovered", {}) or {}
+        return self._disc.get("wallets", []) if self.cfg["discovery"].get("enabled", True) else []
+
+    def st_key(self) -> str | None:
+        acct = secrets_store.load_account("live", ST_VENUE)
+        return acct.get("key") if acct else None
+
+    def fetch_leaderboard(self, key: str) -> list[dict]:
+        d = self.cfg["discovery"]
+        params = {"days": d["days"], "sort": "realized", "direction": "desc", "minTrades": d["min_trades"],
+                  "minWinRate": d["min_win_rate"], "maxSingleTokenPct": d["max_single_token_pct"],
+                  "excludeArbitrage": "true", "limit": 100}
+        r = self.http.get(ST_LEADERBOARD, params=params, headers={"x-api-key": key}, timeout=30)
+        if r.status_code != 200:
+            raise RuntimeError(f"Solana Tracker HTTP {r.status_code}")
+        out = []
+        for t in r.json().get("traders") or []:
+            ident = t.get("identity") or {}
+            if any(ident.get(k) for k in ("bot", "hacker", "exchange", "spamDusting", "developer")):
+                continue
+            w = t.get("wallet")
+            period = t.get("period") or {}
+            trades = (t.get("counts") or {}).get("trades") or 0
+            if not solana.is_address(w) or (period.get("realized") or 0) <= 0:
+                continue
+            if trades / max(1, period.get("tradingDays") or 1) > d["max_trades_per_day"]:
+                continue
+            win = t.get("winRate")
+            if win is not None and win <= 1:
+                win *= 100
+            out.append({"wallet": w, "pnl": float(period.get("realized") or 0), "win": win,
+                        "trades": trades, "name": ident.get("name")})
+        out.sort(key=lambda x: -x["pnl"])
+        return out[: d["top"]]
+
+    def discover_if_due(self, force: bool = False):
+        d = self.cfg["discovery"]
+        if not d.get("enabled", True):
+            return
+        cur = storage.get("pump:discovered", {}) or {}
+        if not force and time.time() - cur.get("at", 0) < d["refresh_hours"] * 3600:
+            return
+        key = self.st_key()
+        if not key:
+            return
+        try:
+            wallets = self.fetch_leaderboard(key)
+            self._disc = {"at": time.time(), "wallets": wallets}
+            self.disc_error = None
+            log.info("pump discovery: %d wallets", len(wallets))
+        except Exception as e:
+            self.disc_error = f"{type(e).__name__}: {str(e)[:120]}"
+            log.warning("pump discovery failed: %s", self.disc_error)
+            self._disc = {"at": time.time() - d["refresh_hours"] * 3600 + 1800, "wallets": cur.get("wallets", [])}
+        storage.put("pump:discovered", self._disc)
+
+    def save_st_key(self, key: str) -> tuple[int, str]:
+        wallets = self.fetch_leaderboard(key)            # raises if the key is wrong
+        where = secrets_store.save_account("live", {"exchange": ST_VENUE, "key": key})
+        self._disc = {"at": time.time(), "wallets": wallets}
+        storage.put("pump:discovered", self._disc)
+        return len(wallets), where
+
+    # ---------------- the loop ----------------
+    def cycle(self):
+        cfg = self.cfg
+        open_any = any(self.positions(m) for m in ("paper", "live"))
+        if not cfg.get("enabled", True) and not open_any:
+            return
+        try:
+            self.discover_if_due()
+        except Exception as e:
+            log.warning("discovery: %s", e)
+        leaders = self.leaders()
+        events = self.poll(leaders) if leaders else []
+        self.last_poll = time.time()
+        with self.lock:
+            for ev in events:
+                try:
+                    self.handle(ev)
+                except Exception as e:
+                    log.exception("pump handle failed")
+                    self._warn("handle", f"⚠️ pump.fun: {type(e).__name__}: {str(e)[:150]}", 600)
+            self.manage()
+
+    def poll(self, leaders: list[str]) -> list[dict]:
+        seen, events, errors = self._seen_map(), [], 0
+        changed = False
+        for addr in leaders:
+            try:
+                sigs = self.rpc.signatures(addr, limit=15, until=seen.get(addr))
+            except solana.RpcError as e:
+                errors += 1
+                self.error = f"Solana RPC: {e}"
+                continue
+            if not sigs:
+                continue
+            if addr not in seen:              # first look at this wallet: start from now
+                seen[addr] = sigs[0]["signature"]
+                changed = True
+                continue
+            last_ok = seen.get(addr)
+            for s in reversed(sigs):          # oldest first
+                if not s.get("err"):
+                    try:
+                        tx = self.rpc.transaction(s["signature"])
+                    except solana.RpcError as e:
+                        errors += 1
+                        self.error = f"Solana RPC: {e}"
+                        break                 # retry from here next poll
+                    for ev in solana.trades_in_tx(tx, addr):
+                        ev.update(leader=addr, sig=s["signature"])
+                        events.append(ev)
+                last_ok = s["signature"]
+            if last_ok != seen.get(addr):
+                seen[addr] = last_ok
+                changed = True
+        if changed:
+            storage.put("pump:seen", seen)
+        if not errors:
+            self.error = None
+        return events
+
+    def handle(self, ev: dict):
+        cfg, mint = self.cfg, ev["mint"]
+        if ev["type"] == "sell":
+            for mode in ("live", "paper"):
+                pos = self.positions(mode).get(mint)
+                if pos and ev["leader"] in pos.get("leaders", []) and cfg.get("sell_with_leader", True):
+                    frac = ev["tokens"] / ev["before"] if ev.get("before") else 1.0
+                    if frac >= 0.5:
+                        self.recent.appendleft((time.time(), ev, "🐋 باعت ← هبيع"))
+                        self.sell(mint, "LEADER", mode=mode, leader_ev=ev)
+            return
+        why = self.skip_reason(ev)
+        self.recent.appendleft((time.time(), ev, why or "✅ نسخت"))
+        if why:
+            log.info("pump skip %s from %s: %s", short(mint), short(ev["leader"]), why)
+            return
+        self.buy(ev)
+
+    def skip_reason(self, ev: dict) -> str | None:
+        cfg, mint, now = self.cfg, ev["mint"], time.time()
+        pos = self.positions()
+        if ev.get("time") and now - ev["time"] > cfg["max_signal_age_sec"]:
+            return "قديمة"
+        if cfg.get("pump_only", True) and not mint.endswith("pump"):
+            return "مش عملة pump.fun"
+        if ev["sol"] < cfg["min_leader_buy_sol"]:
+            return f"شراء صغير ({ev['sol']:.2f} SOL)"
+        if mint in pos:
+            if ev["leader"] not in pos[mint].setdefault("leaders", []):
+                pos[mint]["leaders"].append(ev["leader"])
+                self._save_positions(self.mode)
+            return "معايا بالفعل"
+        buys = self._buys.setdefault(mint, {})
+        buys[ev["leader"]] = now
+        for m in list(self._buys):
+            self._buys[m] = {k: t for k, t in self._buys[m].items() if now - t < 900}
+            if not self._buys[m]:
+                self._buys.pop(m)
+        if not cfg.get("enabled", True):
+            return "النسخ متوقف"
+        if self.e.paused():
+            return "التداول متوقف"
+        cool = storage.get("pump:cool", {}) or {}
+        if now - cool.get(mint, 0) < cfg["cooldown_min"] * 60:
+            return "اتداولت قريب"
+        if len(pos) >= cfg["max_positions"]:
+            return "وصلت لأقصى عدد صفقات"
+        if self.day_pnl() <= -cfg["daily_loss_trades"] * cfg["buy_sol"]:
+            return "وقف الخسارة اليومي"
+        n = cfg.get("min_wallets_agree", 1)
+        if len(self._buys.get(mint, {})) < n:
+            return f"مستني {n} محافظ يشتروها"
+        if self.mode == "live":
+            if not self.e.live_allowed():
+                return "الحقيقي مقفول (BOT_LIVE_CONFIRM)"
+            if not self.address():
+                return "مفيش محفظة بوت"
+        return None
+
+    # ---------------- trading ----------------
+    def _portal(self, action: str, mint: str, amount, in_sol: bool, slippage: float) -> bytes:
+        cfg = self.cfg
+        r = self.http.post(PORTAL, data={
+            "publicKey": self.address(), "action": action, "mint": mint, "amount": amount,
+            "denominatedInSol": "true" if in_sol else "false", "slippage": slippage,
+            "priorityFee": cfg["priority_fee_sol"], "pool": cfg.get("pool", "auto")}, timeout=20)
+        if r.status_code != 200:
+            raise TradeError(f"PumpPortal HTTP {r.status_code}: {r.text[:120]}")
+        return r.content
+
+    def _execute(self, raw: bytes, pre: int, max_spend: int) -> tuple[str, bool, object]:
+        """Sign, simulate (refuse if it would cost more than max_spend lamports), send, wait.
+        Returns (signature, confirmed, error)."""
+        try:
+            tx = solana.sign_tx(raw, self._key())
+        except ValueError as e:
+            raise TradeError(f"رفضت أوقّع المعاملة: {e}") from None
+        sim = self.rpc.simulate(tx, self.address())
+        if sim["err"]:
+            raise TradeError(f"المحاكاة رفضت العملية: {str(sim['err'])[:120]}")
+        spend = pre - sim["lamports_after"]
+        if spend > max_spend:
+            raise TradeError(f"العملية كانت هتصرف {spend / L:.4f} SOL (الحد {max_spend / L:.4f})، رفضتها للأمان")
+        sig = self.rpc.send(tx)
+        ok, err = self.rpc.confirm(sig, 60)
+        return sig, ok, err
+
+    def _holding(self, mint: str, tries: int = 4) -> dict | None:
+        for i in range(tries):
+            held, _ = self.rpc.token_accounts(self.address())
+            if mint in held:
+                return held[mint]
+            if i < tries - 1:
+                time.sleep(1.5 * (i + 1))
+        return None
+
+    def _live_buy(self, mint: str, amount: float) -> dict:
+        cfg, me = self.cfg, self.address()
+        pre = self.rpc.balance(me)
+        lam = int(amount * L)
+        if pre < lam + int(cfg["reserve_sol"] * L):
+            raise TradeError(f"رصيد محفظة البوت {pre / L:.4f} SOL مش كفاية")
+        raw = self._portal("buy", mint, amount, True, cfg["slippage_pct"])
+        bound = int(lam * (1 + cfg["slippage_pct"] / 100) + cfg["priority_fee_sol"] * L + 0.006 * L)
+        sig, ok, err = self._execute(raw, pre, bound)
+        if not ok and err != "timeout":
+            raise TradeError(f"الشراء فشل على الشبكة ({str(err)[:80]}): {sig}")
+        h = self._holding(mint, tries=6 if not ok else 4)       # a late confirmation still counts
+        if not h:
+            raise TradeError(f"الشراء ما اتأكدش ومش لاقي التوكن في المحفظة: {sig}")
+        post = self.rpc.balance(me)
+        return {"sig": sig, "cost": (pre - post) / L, "tokens": h["amount"] / 10 ** h["decimals"]}
+
+    def _close_empty(self) -> float:
+        """Close empty token accounts and get their rent back (~0.002 SOL each)."""
+        try:
+            me = self.address()
+            _, empty = self.rpc.token_accounts(me)
+            if not empty:
+                return 0.0
+            pre = self.rpc.balance(me)
+            tx = solana.close_accounts_tx(self._key(), empty[:8], self.rpc.blockhash())
+            if self.rpc.simulate(tx, me)["err"]:
+                return 0.0
+            ok, _ = self.rpc.confirm(self.rpc.send(tx), 45)
+            return max(0.0, (self.rpc.balance(me) - pre) / L) if ok else 0.0
+        except Exception as e:
+            log.info("close empty accounts: %s", e)
+            return 0.0
+
+    def _live_sell(self, mint: str) -> dict | None:
+        cfg, me = self.cfg, self.address()
+        if not self._holding(mint, tries=3):
+            return None
+        pre = self.rpc.balance(me)
+        max_spend = int(cfg["priority_fee_sol"] * L + 0.01 * L)       # a sell must not cost SOL beyond fees
+        last = None
+        for slip in sorted({cfg["slippage_pct"], max(25, cfg["slippage_pct"] + 10), 40}):
+            try:
+                raw = self._portal("sell", mint, "100%", False, slip)
+                sig, ok, err = self._execute(raw, pre, max_spend)
+                if not ok and not (err == "timeout" and not self._holding(mint, tries=3)):
+                    raise TradeError(f"البيع ما اتأكدش ({str(err)[:80]}): {sig}")
+                post = self.rpc.balance(me)
+                return {"sig": sig, "proceeds": (post - pre) / L + self._close_empty()}
+            except TradeError as e:
+                last = e
+                if "للأمان" in str(e):
+                    raise
+                log.info("pump sell %s with slippage %s failed: %s", short(mint), slip, e)
+        raise last or TradeError("البيع فشل")
+
+    def buy(self, ev: dict):
+        cfg, mint, mode = self.cfg, ev["mint"], self.mode
+        symbol = short(mint)
+        if mode == "live":
+            try:
+                res = self._live_buy(mint, cfg["buy_sol"])
+            except TradeError as e:
+                self.recent[0] = (self.recent[0][0], ev, "❌ الشراء فشل")
+                log.warning("pump buy %s failed: %s", short(mint), e)
+                return self._warn("buy:" + str(e)[:40], f"❌ pump.fun: مقدرتش أشتري {symbol}: {e}", 300)
+            cost, tokens, sig = res["cost"], res["tokens"], res["sig"]
+        else:
+            fill = ev["sol"] / ev["tokens"] * (1 + cfg["paper_cost_pct"] / 100)
+            bal = self.paper_balance()
+            if bal < cfg["buy_sol"]:
+                return self._warn("paper_bal", "🧪 pump.fun: الرصيد الورقي خلص.", 3600)
+            cost, tokens, sig = cfg["buy_sol"], cfg["buy_sol"] / fill, None
+            storage.put("pump:paper_balance", bal - cost)
+        symbol = (self.token_info([mint]).get(mint) or {}).get("symbol") or symbol
+        pos = {"mint": mint, "symbol": symbol, "cost": cost, "tokens": tokens, "entry": cost / tokens,
+               "opened": time.time(), "leaders": [ev["leader"]], "leader_sol": ev["sol"], "sig": sig}
+        self.positions(mode)[mint] = pos
+        self._save_positions(mode)
+        cool = storage.get("pump:cool", {}) or {}
+        cool = {k: t for k, t in cool.items() if time.time() - t < 86400}
+        cool[mint] = time.time()
+        storage.put("pump:cool", cool)
+        storage.log_trade(f"pump_{mode}", symbol, "buy", "OPEN",
+                          {"mint": mint, "sol": cost, "leader": ev["leader"], "sig": sig, "source": "pump"})
+        tag = "🧪 " if mode == "paper" else ""
+        self.e.notify(f"{tag}🐸 نسخت شراء {symbol}\n"
+                      f"دفعت {sol(cost)} SOL | المحفظة {short(ev['leader'])} اشترت بـ {ev['sol']:.2f} SOL\n"
+                      f"بيع عند +{cfg['take_profit_pct']}% أو -{cfg['stop_loss_pct']}% أو لما تبيع"
+                      + (f"\nsolscan.io/tx/{sig}" if sig else ""))
+
+    def sell(self, mint: str, reason: str, mode: str | None = None, leader_ev: dict | None = None) -> str:
+        mode = mode or self.mode
+        with self.lock:
+            pos = self.positions(mode).get(mint)
+            if not pos:
+                return "الصفقة دي مش مفتوحة."
+            cfg, sig = self.cfg, None
+            if mode == "live":
+                try:
+                    res = self._live_sell(mint)
+                except TradeError as e:
+                    log.warning("pump sell %s failed: %s", short(mint), e)
+                    if reason != "MANUAL" and pos.get("retry") != reason:
+                        pos["retry"] = reason                   # manage() keeps trying this exit
+                        self._save_positions(mode)
+                    self._warn("sell:" + mint, f"❌ pump.fun: مقدرتش أبيع {pos['symbol']}: {e}\n"
+                                               "هحاول تاني في الدورة الجاية.", 300)
+                    return f"❌ البيع فشل: {e}"
+                if res is None:
+                    reason, proceeds = "GONE", 0.0
+                else:
+                    proceeds, sig = res["proceeds"], res["sig"]
+            else:
+                if leader_ev:
+                    price = leader_ev["sol"] / leader_ev["tokens"]
+                else:
+                    price = self._px.get(mint) or self.token_info([mint]).get(mint, {}).get("price_sol")
+                    if not price:
+                        return "❌ مش لاقي سعر للتوكن دلوقتي، جرّب كمان شوية."
+                proceeds = pos["tokens"] * price * (1 - cfg["paper_cost_pct"] / 100)
+                storage.put("pump:paper_balance", self.paper_balance() + proceeds)
+            pnl = proceeds - pos["cost"]
+            pct = pnl / pos["cost"] * 100 if pos["cost"] else 0
+            self.positions(mode).pop(mint, None)
+            self._save_positions(mode)
+            self._add_day_pnl(mode, pnl)
+            storage.log_trade(f"pump_{mode}", pos["symbol"], "sell", reason,
+                              {"mint": mint, "sol": proceeds, "pnl_sol": pnl, "pct": pct, "sig": sig,
+                               "source": "pump"})
+            tag = "🧪 " if mode == "paper" else ""
+            text = (f"{tag}🐸 بعت {pos['symbol']} ({EXIT_LABEL.get(reason, reason)})\n"
+                    f"{'✅' if pnl >= 0 else '🔻'} {pnl:+.4f} SOL ({pct:+.0f}%)"
+                    + (f"\nsolscan.io/tx/{sig}" if sig else ""))
+            self.e.notify(text)
+            return text
+
+    def sell_all(self) -> str:
+        out = [self.sell(m, "MANUAL", mode=mode) for mode in ("live", "paper") for m in list(self.positions(mode))]
+        return "\n\n".join(out) if out else "مفيش صفقات مفتوحة."
+
+    def manage(self):
+        """Take profit, stop loss and max holding time, for open positions of both modes."""
+        open_ = {m: p for mode in ("live", "paper") for m, p in self.positions(mode).items()}
+        if not open_ or time.time() - self._px_at < self.cfg.get("price_check_sec", 15):
+            return
+        self._px_at = time.time()
+        info = self.token_info(list(open_))
+        cfg = self.cfg
+        for mode in ("live", "paper"):
+            for mint, pos in list(self.positions(mode).items()):
+                if pos.get("retry"):
+                    self.sell(mint, pos["retry"], mode=mode)
+                    continue
+                p = (info.get(mint) or {}).get("price_sol")
+                if p:
+                    self._px[mint] = p
+                    chg = p / pos["entry"] - 1
+                    if chg >= cfg["take_profit_pct"] / 100:
+                        self.sell(mint, "TP", mode=mode)
+                        continue
+                    if chg <= -cfg["stop_loss_pct"] / 100:
+                        self.sell(mint, "SL", mode=mode)
+                        continue
+                if time.time() - pos["opened"] > cfg["max_hold_min"] * 60:
+                    self.sell(mint, "TIME", mode=mode)
+
+    def orphans(self) -> dict:
+        """Tokens in the bot wallet that no open position tracks (e.g. a buy that confirmed late)."""
+        if not self.address():
+            return {}
+        held, _ = self.rpc.token_accounts(self.address())
+        tracked = set(self.positions("live"))
+        return {m: h for m, h in held.items() if m not in tracked}
+
+    def sell_orphan(self, mint: str) -> str:
+        with self.lock:
+            try:
+                res = self._live_sell(mint)
+            except TradeError as e:
+                return f"❌ البيع فشل: {e}"
+            if res is None:
+                return "التوكن ده مش في المحفظة."
+            storage.log_trade("pump_live", short(mint), "sell", "MANUAL",
+                              {"mint": mint, "sol": res["proceeds"], "sig": res["sig"], "source": "pump"})
+            return f"✅ بعت {short(mint)} ورجع {res['proceeds']:+.4f} SOL\nsolscan.io/tx/{res['sig']}"
+
+    def withdraw(self, to: str) -> tuple[str, float]:
+        """Send the bot wallet's SOL to the owner's address (keeps a little if positions are open)."""
+        with self.lock:
+            me = self.address()
+            if not me or not solana.is_address(to) or to == me:
+                raise TradeError("عنوان السحب مش صحيح")
+            bal = self.rpc.balance(me)
+            keep = int(self.cfg["reserve_sol"] * L) if self.positions("live") else 0
+            amount = bal - 5000 - keep
+            if amount <= 0:
+                raise TradeError(f"مفيش رصيد كفاية للسحب ({bal / L:.4f} SOL)")
+            tx = solana.transfer_tx(self._key(), to, amount, self.rpc.blockhash())
+            sim = self.rpc.simulate(tx, me)
+            if sim["err"]:
+                raise TradeError(f"المحاكاة رفضت التحويل: {str(sim['err'])[:120]}")
+            sig = self.rpc.send(tx)
+            ok, err = self.rpc.confirm(sig, 60)
+            if not ok:
+                raise TradeError(f"التحويل ما اتأكدش ({str(err)[:80]}): {sig}")
+            log.info("pump: withdrew %.4f SOL", amount / L)
+            return sig, amount / L
+
+    # ---------------- startup checks (no funds involved) ----------------
+    def pipeline_check(self):
+        """Ask PumpPortal for a tiny buy with a throwaway, empty key, check the transaction
+        shape, sign it and simulate it. Nothing is sent. Logged only."""
+        try:
+            slot = self.rpc.call("getSlot")
+            log.info("pump check: solana rpc ok (%s), slot %s", "public" if self.rpc.public else "custom", slot)
+        except Exception as e:
+            log.warning("pump check: solana rpc failed: %s", e)
+            return
+        try:
+            r = self.http.get(DEX_BOOSTS, timeout=15)
+            mint = next((t["tokenAddress"] for t in r.json() if t.get("chainId") == "solana"
+                         and str(t.get("tokenAddress", "")).endswith("pump")), None)
+            if not mint:
+                log.warning("pump check: no pump.fun token found to test with")
+                return
+            seed = solana.new_seed()
+            r = self.http.post(PORTAL, data={"publicKey": solana.address(seed), "action": "buy", "mint": mint,
+                                             "amount": 0.001, "denominatedInSol": "true", "slippage": 15,
+                                             "priorityFee": 0.0001, "pool": "auto"}, timeout=20)
+            if r.status_code != 200:
+                log.warning("pump check: pumpportal HTTP %s %s", r.status_code, r.text[:150])
+                return
+            tx = solana.sign_tx(r.content, seed)
+            n, msg = solana.split_tx(tx)
+            info = solana.message_info(msg)
+            sim = self.rpc.simulate(tx, solana.address(seed))
+            log.info("pump check: pumpportal ok, tx v%s keys=%d signed; simulation (empty wallet) -> %s",
+                     info["version"], len(info["keys"]), str(sim["err"])[:120])
+            px = self.token_info([mint]).get(mint)
+            log.info("pump check: dexscreener %s", "ok" if px else "no price")
+        except Exception as e:
+            log.warning("pump check failed: %s: %s", type(e).__name__, str(e)[:200])

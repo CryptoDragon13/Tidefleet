@@ -1,0 +1,59 @@
+# paper = simulated trades on real prices (start here)
+# testnet = real orders with fake money on the exchange testnet
+# live = REAL MONEY (also needs env BOT_LIVE_CONFIRM=I_UNDERSTAND_THE_RISK)
+mode: paper
+
+exchange:
+  id: binance          # binance / bybit / okx / bitget ... (any ccxt exchange with futures)
+  market_type: swap    # USDT perpetual futures
+
+universe:
+  quote: USDT
+  top_n_by_volume: 40          # scan the 40 most liquid perpetuals
+  min_24h_volume_usd: 20000000
+  blacklist: [USDC, FDUSD, TUSD, BUSD, DAI]
+
+strategy:
+  timeframe: 1h        # signal timeframe
+  htf: 4h              # trend filter timeframe
+  min_score: 70        # 0-100, higher = fewer but stronger signals
+  require_htf_trend: true
+  breakout_lookback: 20
+  min_adx: 20
+  rsi_long: [50, 70]
+  rsi_short: [30, 50]
+  funding_extreme: 0.0005     # 0.05% per 8h
+  funding_penalty: 15
+  max_new_trades_per_scan: 2
+  weights:
+    trend: 25
+    ema_stack: 15
+    momentum: 15
+    rsi: 10
+    adx: 10
+    volume: 10
+    breakout: 10
+    squeeze: 5
+
+risk:
+  risk_per_trade_pct: 0.01     # lose max 1% of account if SL hits
+  reward_risk: 2.0             # TP = 2x the SL distance
+  sl_atr_mult: 1.5
+  max_sl_pct: 0.06             # skip coins needing a stop wider than 6%
+  max_leverage: 5
+  max_position_pct: 0.20       # max 20% of account as margin per trade
+  margin_mode: isolated
+  max_open_positions: 3
+  max_daily_loss_pct: 0.04     # pause trading for the day after -4%
+  symbol_cooldown_min: 240
+
+execution:
+  auto_trade: true      # false = only send Telegram alerts
+  scan_interval_sec: 900
+
+paper:
+  starting_balance: 1000
+
+backtest:
+  fee_pct: 0.0005       # taker fee per side
+  slippage_pct: 0.0003

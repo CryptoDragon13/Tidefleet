@@ -1,10 +1,10 @@
 .env*
 !.env.example
-*.sqlite*
-*.db
 __pycache__/
-.venv/
 *.pyc
-*.zip
+.venv/
+state.json
+backtest_trades.csv
+data/
 *.pem
 *.key

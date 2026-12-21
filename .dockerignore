@@ -1,11 +1,6 @@
-.env*
-!.env.example
-*.sqlite*
-*.db
-__pycache__/
-.venv/
-*.pyc
-*.zip
-*.pem
-*.key
 .git
+.env*
+__pycache__/
+state.json
+backtest_trades.csv
+data/

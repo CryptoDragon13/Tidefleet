@@ -28,6 +28,7 @@ TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 WSOL = "So11111111111111111111111111111111111111112"
 DEFAULT_RPC = "https://api.mainnet-beta.solana.com"
+PUBLIC_RPCS = [DEFAULT_RPC, "https://solana-rpc.publicnode.com", "https://api.mainnet.solana.com"]
 
 
 class RpcError(Exception):
@@ -222,15 +223,41 @@ def close_accounts_tx(seed: bytes, accounts: list[tuple[str, str]], blockhash: s
 
 # ---------------- RPC ----------------
 class RPC:
-    def __init__(self, url: str | None = None, timeout: float = 20):
-        self.url = url or os.getenv("SOLANA_RPC_URL") or DEFAULT_RPC
+    """JSON-RPC client over several endpoints. A private endpoint (Helius etc.) is used first.
+    An endpoint that answers 429/403/5xx or doesn't answer is skipped for a while and the
+    next one is tried at once, instead of waiting on a busy shared server."""
+
+    def __init__(self, url: str | None = None, timeout: float = 10):
+        self.private = url or os.getenv("SOLANA_RPC_URL") or None
         self.timeout = timeout
         self._local = threading.local()
         self._id = 0
+        self.cool: dict = {}
+        self.busy_at = 0.0                     # last time an endpoint was busy (for the UI)
+
+    def set_private(self, url: str | None):
+        self.private = url or None
+
+    @property
+    def urls(self) -> list[str]:
+        return ([self.private] if self.private else []) + PUBLIC_RPCS
+
+    @property
+    def url(self) -> str:
+        return self._order()[0]
 
     @property
     def public(self) -> bool:
-        return self.url == DEFAULT_RPC
+        return not self.private
+
+    def _order(self) -> list[str]:
+        now = time.time()
+        ok = [u for u in self.urls if self.cool.get(u, 0) <= now]
+        return ok or sorted(self.urls, key=lambda u: self.cool.get(u, 0))
+
+    def _rest(self, url: str, seconds: float):
+        self.cool[url] = time.time() + seconds
+        self.busy_at = time.time()
 
     def _http(self) -> requests.Session:
         s = getattr(self._local, "s", None)
@@ -238,33 +265,47 @@ class RPC:
             s = self._local.s = requests.Session()
         return s
 
-    def call(self, method: str, params: list | None = None, retries: int = 3):
+    def call(self, method: str, params: list | None = None, retries: int = 2):
         self._id += 1
         body = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params or []}
-        delay = 1.0
+        last = "no endpoint"
         for attempt in range(retries):
-            try:
-                r = self._http().post(self.url, json=body, timeout=self.timeout)
-            except requests.RequestException as e:
-                if attempt == retries - 1:
-                    raise RpcError(f"{method}: {type(e).__name__}") from None
-                time.sleep(delay)
-                delay *= 2
-                continue
-            if r.status_code == 429 or r.status_code >= 500:
-                if attempt == retries - 1:
+            for url in self._order():
+                try:
+                    r = self._http().post(url, json=body, timeout=self.timeout)
+                except requests.RequestException as e:
+                    self._rest(url, 60)
+                    last = type(e).__name__
+                    continue
+                if r.status_code == 429:
+                    self._rest(url, 20)
+                    last = "HTTP 429"
+                    continue
+                if r.status_code in (401, 403) or r.status_code >= 500:
+                    self._rest(url, 120)
+                    last = f"HTTP {r.status_code}"
+                    continue
+                if not r.ok:
                     raise RpcError(f"{method}: HTTP {r.status_code}")
-                time.sleep(delay)
-                delay *= 2
-                continue
-            if not r.ok:
-                raise RpcError(f"{method}: HTTP {r.status_code}")
-            out = r.json()
-            if out.get("error"):
-                err = out["error"]
-                raise RpcError(f"{method}: {err.get('message', err)}"[:300])
-            return out.get("result")
-        raise RpcError(method)
+                try:
+                    out = r.json()
+                except ValueError:
+                    self._rest(url, 60)
+                    last = "bad response"
+                    continue
+                err = out.get("error")
+                if err:
+                    msg = str(err.get("message", err)) if isinstance(err, dict) else str(err)
+                    code = err.get("code") if isinstance(err, dict) else None
+                    if code in (-32429, 429, -32601) or "rate" in msg.lower() or "too many" in msg.lower():
+                        self._rest(url, 600 if code == -32601 else 20)
+                        last = msg[:80]
+                        continue
+                    raise RpcError(f"{method}: {msg}"[:300])
+                return out.get("result")
+            if attempt < retries - 1:
+                time.sleep(1.0)
+        raise RpcError(f"{method}: {last}")
 
     def balance(self, addr: str) -> int:
         return int(self.call("getBalance", [addr, {"commitment": "confirmed"}])["value"])
@@ -284,7 +325,7 @@ class RPC:
     def send(self, raw: bytes, skip_preflight: bool = True) -> str:
         return self.call("sendTransaction", [base64.b64encode(raw).decode(), {
             "encoding": "base64", "skipPreflight": skip_preflight, "preflightCommitment": "processed",
-            "maxRetries": 3}], retries=1)
+            "maxRetries": 3}], retries=2)
 
     def status(self, sig: str) -> dict | None:
         v = self.call("getSignatureStatuses", [[sig], {"searchTransactionHistory": False}])["value"]
@@ -303,7 +344,7 @@ class RPC:
                     return False, st["err"]
                 if st.get("confirmationStatus") in ("confirmed", "finalized"):
                     return True, None
-            time.sleep(1.5)
+            time.sleep(2.0)
         return False, "timeout"
 
     def token_accounts(self, owner: str) -> tuple[dict, list]:

@@ -613,6 +613,8 @@ class UI(PumpUI):
                 return self.pump_key_input(msg)
             if st["name"] == "pump_goal":
                 return self.pump_goal_input(text)
+            if st["name"] == "pump_rpc":
+                return self.pump_rpc_input(msg)
         self.state = None
         cmd = text.split()[0].split("@")[0].lower() if text else ""
         if cmd == "/positions":

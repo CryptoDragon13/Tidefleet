@@ -1,5 +1,6 @@
 """Telegram screens for pump.fun copy trading (callbacks start with "f:")."""
 import html
+import threading
 import time
 
 import solana
@@ -51,13 +52,17 @@ class PumpUI:
         return self.e.pump
 
     def _bal_line(self) -> str:
+        """Balance from memory only (the loop refreshes it), so the buttons never wait on the network."""
         pf = self.pump
         if not pf.address():
             return ""
-        try:
-            return f"رصيد محفظة البوت: {pf.wallet_balance():,.4f} SOL"
-        except Exception as ex:
-            return f"⚠️ مش قادر أقرا رصيد المحفظة: {type(ex).__name__}"
+        bal, age = pf.cached_balance()
+        if age is None or age > 25:
+            threading.Thread(target=pf.refresh_balance, kwargs={"every": 5}, daemon=True).start()
+        if bal is None:
+            return "رصيد محفظة البوت: ⏳ بجيبه… (دوس 🔄 تحديث بعد ثواني)"
+        old = f" (من {int(age // 60)} دقيقة)" if age and age > 90 else ""
+        return f"رصيد محفظة البوت: {bal:,.4f} SOL{old}"
 
     # ---------- main ----------
     def pump_home(self, mid=None, header: str = ""):
@@ -78,12 +83,12 @@ class PumpUI:
         lines += [f"محافظ متابَعة: {len(pf.leaders())} (يدوي {n_manual} + تلقائي {n_auto}) | "
                   f"آخر متابعة: {self.t(pf.last_poll)}",
                   f"صفقات مفتوحة: {len(pos)}/{c['max_positions']} | نتيجة النهارده: {pf.day_pnl():+.4f} SOL",
-                  f"كل صفقة {pf.trade_size():.3f} SOL"
+                  f"كل صفقة {pf.trade_size(network=False):.3f} SOL"
                   + (f" ({c['size_pct']}% من الرصيد)" if c.get("size_pct") else "")
                   + f" | بيع عند +{c['take_profit_pct']}% أو -{c['stop_loss_pct']}%"
                   + (" أو لما المحفظة تبيع" if c.get("sell_with_leader", True) else ""),
                   f"النسخ: {'✅ شغال' if c.get('enabled', True) else '⬜ متوقف'}"]
-        gs = pf.goal_status()
+        gs = pf.goal_status(network=False)
         if gs and gs.get("mode") == mode:
             if gs["done"]:
                 lines.append(f"🎯 الهدف ${gs['usd']:,.0f}: ✅ وصلت له. البوت واقف عن الشراء لحد ما تحط هدف جديد.")
@@ -97,17 +102,18 @@ class PumpUI:
         if not pf.leaders() and not auto_on:
             lines.append("\nℹ️ ضيف محافظ من 👛 المحافظ أو شغّل 🤖 الاختيار التلقائي عشان البوت يبدأ.")
         if mode == "live" and addr:
-            try:
-                bal = pf.wallet_balance()
-            except Exception:
-                bal = None
-            need = pf.trade_size() + c["reserve_sol"]
+            bal = pf.cached_balance()[0]
+            need = pf.trade_size(network=False) + c["reserve_sol"]
             if bal is not None and bal < need:
                 lines.append(f"💰 ابعت SOL لمحفظة البوت عشان يبدأ (أقل حاجة {need:.3f} SOL لصفقة واحدة).")
         if mode == "live" and not self.e.live_allowed():
             lines.append("🔒 الحقيقي مقفول: BOT_LIVE_CONFIRM مش موجود في Railway Variables.")
         if pf.error:
             lines.append(f"⚠️ {html.escape(pf.error)}")
+        busy = pf.rpc.public and pf.rpc.busy_at and time.time() - pf.rpc.busy_at < 600
+        if busy:
+            lines.append("🐢 سيرفرات سولانا العامة زحمة دلوقتي، فالبوت بيبدّل بينها والأوامر ممكن تتأخر. "
+                         "دوس ⚡ سرّع البوت.")
         rows = []
         if not addr:
             rows.append([("👛 اعمل محفظة البوت", "f:new")])
@@ -115,6 +121,7 @@ class PumpUI:
                  [("⚙️ الإعدادات", "f:s"), ("🔄 تحديث", "f:home")],
                  [("🎯 هدف الربح", "f:g"), ("💸 سحب", "f:wd")],
                  [("🔎 آخر فحص", "f:a"), ("🧾 السجل", "f:h")],
+                 [("⚡ سرّع البوت (Helius مجاني)" if pf.rpc.public else "⚡ سيرفر سولانا خاص ✅", "f:rpc")],
                  [(("✅" if (c.get("auto") or {}).get("enabled", False) else "⬜") + " 🤖 يختار عملات بنفسه",
                    "s:pump.auto.enabled:t")],
                  [(("✓ " if mode == "paper" else "") + "🧪 ورقي", "f:m:paper"),
@@ -263,18 +270,18 @@ class PumpUI:
 
         def mk(cur, val, label):
             return ("✓ " if cur == val else "") + label
-        size_line = (f"مبلغ الصفقة: {pct}% من رصيد البوت (دلوقتي ≈ {self.pump.trade_size():.3f} SOL)، "
+        size_line = (f"مبلغ الصفقة: {pct}% من رصيد البوت (دلوقتي ≈ {self.pump.trade_size(network=False):.3f} SOL)، "
                      "بيكبر لما يكسب ويصغر لما يخسر" if pct else f"مبلغ الصفقة: ثابت {b} SOL")
         lines = ["⚙️ إعدادات pump.fun", size_line, f"أقصى صفقات مع بعض: {mx}",
                  f"البيع: +{tp}% ربح | -{sl}% خسارة | بعد {c['max_hold_min']} دقيقة"
                  f" | مع المحفظة {'✅' if c.get('sell_with_leader', True) else '⬜'}",
                  f"تجاهل شراء المحفظة لو أقل من {ml} SOL (عشان الطُعم)",
                  f"اشتري لما {ag} محفظة أو أكتر يشتروا نفس العملة",
-                 f"وقف يومي بعد خسارة {c['daily_loss_trades']} صفقات ({c['daily_loss_trades'] * self.pump.trade_size():.2f} SOL)",
+                 f"وقف يومي بعد خسارة {c['daily_loss_trades']} صفقات ({c['daily_loss_trades'] * self.pump.trade_size(network=False):.2f} SOL)",
                  f"Slippage {c['slippage_pct']}% | رسوم أولوية {c['priority_fee_sol']} SOL"]
         rows = [
-            [(mk(pct, 10, "📈 10%"), "s:pump.size_pct:10"), (mk(pct, 20, "20%"), "s:pump.size_pct:20"),
-             (mk(pct, 30, "30% من الرصيد"), "s:pump.size_pct:30")],
+            [(mk(pct, 10, "📈 10%"), "s:pump.size_pct:10"), (mk(pct, 15, "15%"), "s:pump.size_pct:15"),
+             (mk(pct, 20, "20%"), "s:pump.size_pct:20"), (mk(pct, 30, "30% من الرصيد"), "s:pump.size_pct:30")],
             [(mk(b if not pct else None, 0.02, "💰 ثابت 0.02"), "f:fixed:0.02"),
              (mk(b if not pct else None, 0.05, "0.05"), "f:fixed:0.05"),
              (mk(b if not pct else None, 0.1, "0.1 SOL"), "f:fixed:0.1")],
@@ -312,7 +319,7 @@ class PumpUI:
                 c = pf.cfg
                 bal = self._bal_line() or ""
                 return self.show(f"⚠️ هتشغّل نسخ pump.fun بفلوس حقيقية.\n{bal}\n"
-                                 f"البوت هيشتري ويبيع عملات ميم لوحده بـ {pf.trade_size():.3f} SOL في الصفقة، "
+                                 f"البوت هيشتري ويبيع عملات ميم لوحده بـ {pf.trade_size(network=False):.3f} SOL في الصفقة، "
                                  f"لحد {c['max_positions']} صفقات مع بعض، والخسارة واردة جدًا.\nمتأكد؟",
                                  keyboard([[("✅ أيوه، شغّل الحقيقي", "f:mok:live")], [("🔙 لأ، رجوع", "f:home")]]), mid)
         self.e.set("pump.mode", mode)
@@ -342,16 +349,47 @@ class PumpUI:
         kb = keyboard([[("🔄 افحص دلوقتي", "f:an")], [("🐸 pump.fun", "f:home")]])
         self.show("\n".join(lines), kb, mid, html_mode=True)
 
+    # ---------- faster Solana server ----------
+    def pump_rpc_view(self, mid=None):
+        pf = self.pump
+        self.state = {"name": "pump_rpc", "expires": time.time() + 900}
+        now = ("✅ البوت شغال دلوقتي على سيرفر خاص بيك." if not pf.rpc.public else
+               "البوت شغال دلوقتي على سيرفرات سولانا العامة المجانية، ودي بيستخدمها ناس كتير فبتزحم وترفض طلبات.")
+        self.show("⚡ سيرفر سولانا خاص (أسرع وأثبت)\n" + now + "\n\n"
+                  "1. ادخل helius.dev واعمل حساب مجاني (Free).\n"
+                  "2. من الـ Dashboard انسخ الـ API Key (أو رابط الـ RPC كامل).\n"
+                  "3. ابعتهولي هنا، وهمسح رسالتك وأخزنه مشفّر.\n\n"
+                  "الخطة المجانية فيها 10 طلبات في الثانية، وده كفاية للبوت.",
+                  keyboard([[("إلغاء", "x:cancel")]]), mid)
+
+    def pump_rpc_input(self, msg):
+        self.state = None
+        text = (msg.get("text") or "").strip()
+        deleted = self.tg.delete(msg["chat"]["id"], msg["message_id"])
+        warn = "" if deleted else "\n⚠️ مقدرتش أمسح رسالتك، امسحها بإيدك."
+        m = self.tg.send("⏳ بجرّب السيرفر…" + warn)
+
+        def job():
+            try:
+                slot, where = self.pump.save_rpc(text)
+            except Exception as ex:
+                return self.show(f"❌ مشتغلش: {str(ex)[:150]}", keyboard([[("🔁 جرّب تاني", "f:rpc"),
+                                                                           ("🐸 pump.fun", "f:home")]]), m)
+            self.show(f"✅ البوت بقى على السيرفر الخاص بيك (slot {slot}). متخزن مشفّر في {where}.",
+                      keyboard([[("🐸 pump.fun", "f:home")]]), m)
+        self.spawn(job)
+
     # ---------- profit goal ----------
     def pump_goal_view(self, mid=None, header: str = ""):
         pf, c = self.pump, self.pump.cfg
-        gs, px = pf.goal_status(), pf.sol_usd()
+        gs = pf.goal_status(network=False)
+        px = pf._solusd[1] if pf._solusd else None
         lines = ([header, ""] if header else []) + [
             "🎯 هدف الربح",
             "البوت مش بيقدر يختار عملات هتجيب مبلغ معيّن، ومحدش يقدر يتوقع عملات الميم. "
             "الهدف بيحدد للبوت إمتى يقف: لما الربح من الصفقات المقفولة يوصل للرقم ده، "
             "بيبطّل يشتري وبيبيع الصفقات المفتوحة، وبعدها إنت تسحب.", ""]
-        size = pf.trade_size()
+        size = pf.trade_size(network=False)
         win = size * c["take_profit_pct"] / 100
         loss = size * c["stop_loss_pct"] / 100
         if px:
@@ -455,6 +493,8 @@ class PumpUI:
             return self.pump_mode(p[2], mid, confirmed=a == "mok")
         if a == "a":
             return self.pump_scan_view(mid)
+        if a == "rpc":
+            return self.pump_rpc_view(mid)
         if a == "fixed" and len(p) == 3:
             try:
                 v = float(p[2])

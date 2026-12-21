@@ -31,7 +31,7 @@ DEX_BOOSTS = "https://api.dexscreener.com/token-boosts/top/v1"
 DEX_BOOSTS_LATEST = "https://api.dexscreener.com/token-boosts/latest/v1"
 DEX_PROFILES = "https://api.dexscreener.com/token-profiles/latest/v1"
 ST_LEADERBOARD = "https://data.solanatracker.io/v2/pnl/leaderboard/top"
-VENUE, ST_VENUE = "pumpfun", "solanatracker"
+VENUE, ST_VENUE, RPC_VENUE = "pumpfun", "solanatracker", "solrpc"
 L = solana.LAMPORTS
 EXIT_LABEL = {"TP": "🎯 هدف", "SL": "🛑 وقف", "LEADER": "🐋 المحفظة باعت", "TIME": "⏰ خلص الوقت",
               "MANUAL": "✋ يدوي", "GONE": "❔ التوكن مش في المحفظة", "GOAL": "🏁 وصلت لهدف الربح"}
@@ -75,6 +75,8 @@ class PumpTrader:
         self._goal = None
         self._solusd = None
         self._auto_at = 0.0
+        self._bal_at_try = 0.0
+        self._cleanup_at = time.time()
         self.auto_last = (0.0, [])                # last scan: [(mint, info, reason or None)]
 
     # ---------------- settings ----------------
@@ -143,10 +145,30 @@ class PumpTrader:
         if not addr:
             return None
         at, val = self._bal
-        if val is None or time.time() - at > max_age:
-            val = self.rpc.balance(addr) / L
-            self._bal = (time.time(), val)
-        return val
+        if val is not None and time.time() - at <= max_age:
+            return val
+        try:
+            fresh = self.rpc.balance(addr) / L
+        except solana.RpcError:
+            if val is not None:
+                return val                       # last known value while the server is busy
+            raise
+        self._bal = (time.time(), fresh)
+        return fresh
+
+    def cached_balance(self) -> tuple[float | None, float | None]:
+        """(balance, age in seconds) without any network call."""
+        at, val = self._bal
+        return val, (time.time() - at if val is not None else None)
+
+    def refresh_balance(self, every: float = 30):
+        if not self.address() or time.time() - self._bal_at_try < every:
+            return
+        self._bal_at_try = time.time()
+        try:
+            self.wallet_balance(max_age=0)
+        except Exception as e:
+            log.info("balance refresh: %s", e)
 
     def paper_balance(self) -> float:
         if self._paper is None:
@@ -157,26 +179,29 @@ class PumpTrader:
         self._paper = value
         storage.put("pump:paper_balance", value)
 
-    def equity(self, mode: str | None = None) -> float | None:
+    def equity(self, mode: str | None = None, network: bool = True) -> float | None:
         """Bot balance in SOL: free SOL plus what is in open trades (at cost)."""
         mode = mode or self.mode
         in_trades = sum(p["cost"] for p in self.positions(mode).values())
         if mode == "paper":
             return self.paper_balance() + in_trades
-        try:
-            bal = self.wallet_balance(max_age=10)
-        except Exception:
-            return None
+        if not network:
+            bal = self.cached_balance()[0]
+        else:
+            try:
+                bal = self.wallet_balance(max_age=30)
+            except Exception:
+                return None
         return None if bal is None else bal + in_trades
 
-    def trade_size(self, mode: str | None = None) -> float:
+    def trade_size(self, mode: str | None = None, network: bool = True) -> float:
         """SOL per trade: a share of the bot's balance (grows after wins, shrinks after losses),
         or the fixed buy_sol when size_pct is 0."""
         cfg = self.cfg
         pct = cfg.get("size_pct") or 0
         if pct <= 0:
             return cfg["buy_sol"]
-        eq = self.equity(mode)
+        eq = self.equity(mode, network=network)
         if not eq:
             return cfg["buy_sol"]
         size = eq * pct / 100
@@ -284,11 +309,11 @@ class PumpTrader:
         self._goal = {"usd": float(usd), "since": time.time(), "pnl_sol": 0.0, "mode": self.mode, "done": False}
         storage.put("pump:goal", self._goal)
 
-    def goal_status(self) -> dict | None:
+    def goal_status(self, network: bool = True) -> dict | None:
         g = self.goal()
         if not g:
             return None
-        px = self.sol_usd()
+        px = self.sol_usd() if network else (self._solusd[1] if self._solusd else None)
         pnl_usd = g["pnl_sol"] * px if px else None
         return {**g, "pnl_usd": pnl_usd, "pct": (pnl_usd / g["usd"] * 100) if pnl_usd is not None else None}
 
@@ -398,6 +423,12 @@ class PumpTrader:
                 log.exception("pump auto scan failed")
                 self._warn("auto", f"⚠️ pump.fun (اختيار تلقائي): {type(e).__name__}: {str(e)[:150]}", 1800)
             self.manage()
+            self.refresh_balance()
+            self.sol_usd()
+            if time.time() - self._cleanup_at > 900 and self.address() and self.mode == "live":
+                self._cleanup_at = time.time()
+                if not self.rpc.busy_at or time.time() - self.rpc.busy_at > 60:
+                    self._close_empty()
 
     def poll(self, leaders: list[str]) -> list[dict]:
         seen, events, errors = self._seen_map(), [], 0
@@ -502,7 +533,7 @@ class PumpTrader:
                 return "مفيش محفظة بوت"
             need = size + cfg["reserve_sol"]
             try:
-                bal = self.wallet_balance(max_age=0)
+                bal = self.wallet_balance(max_age=20)
             except Exception:
                 bal = None
             if bal is not None and bal < need:
@@ -618,29 +649,52 @@ class PumpTrader:
             tx = solana.sign_tx(raw, self._key())
         except ValueError as e:
             raise TradeError(f"رفضت أوقّع المعاملة: {e}") from None
-        sim = self.rpc.simulate(tx, self.address())
+        try:
+            sim = self.rpc.simulate(tx, self.address())
+        except solana.RpcError as e:
+            raise TradeError(f"سيرفر سولانا مشغول: {e}") from None
         if sim["err"]:
             raise TradeError(f"المحاكاة رفضت العملية: {str(sim['err'])[:120]}")
         spend = pre - sim["lamports_after"]
         if spend > max_spend:
             raise TradeError(f"العملية كانت هتصرف {spend / L:.4f} SOL (الحد {max_spend / L:.4f})، رفضتها للأمان")
-        sig = self.rpc.send(tx)
-        self._bal = (0.0, None)
-        ok, err = self.rpc.confirm(sig, 60)
+        try:
+            sig = self.rpc.send(tx)
+        except solana.RpcError as e:
+            raise TradeError(f"سيرفر سولانا مشغول: {e}") from None
+        self._bal = (0.0, self._bal[1])
+        self._bal_at_try = 0.0
+        ok, err = self.rpc.confirm(sig, 45)
         return sig, ok, err
 
     def _holding(self, mint: str, tries: int = 4) -> dict | None:
+        """Our token account for mint, or None. Raises TradeError if the server never answered."""
+        answered = False
         for i in range(tries):
-            held, _ = self.rpc.token_accounts(self.address())
-            if mint in held:
-                return held[mint]
+            try:
+                held, _ = self.rpc.token_accounts(self.address())
+                answered = True
+                if mint in held:
+                    return held[mint]
+            except solana.RpcError:
+                pass
             if i < tries - 1:
                 time.sleep(1.5 * (i + 1))
+        if not answered:
+            raise TradeError("سيرفر سولانا مشغول ومش قادر أشوف التوكنز اللي في المحفظة")
         return None
+
+    def _balance_now(self) -> int:
+        try:
+            lam = self.rpc.balance(self.address())
+        except solana.RpcError as e:
+            raise TradeError(f"سيرفر سولانا مشغول: {e}") from None
+        self._bal = (time.time(), lam / L)
+        return lam
 
     def _live_buy(self, mint: str, amount: float) -> dict:
         cfg, me = self.cfg, self.address()
-        pre = self.rpc.balance(me)
+        pre = self._balance_now()
         lam = int(amount * L)
         if pre < lam + int(cfg["reserve_sol"] * L):
             raise TradeError(f"رصيد محفظة البوت {pre / L:.4f} SOL مش كفاية")
@@ -649,10 +703,16 @@ class PumpTrader:
         sig, ok, err = self._execute(raw, pre, bound)
         if not ok and err != "timeout":
             raise TradeError(f"الشراء فشل على الشبكة ({str(err)[:80]}): {sig}")
-        h = self._holding(mint, tries=6 if not ok else 4)       # a late confirmation still counts
+        try:
+            h = self._holding(mint, tries=6 if not ok else 4)   # a late confirmation still counts
+        except TradeError:
+            h = None
         if not h:
-            raise TradeError(f"الشراء ما اتأكدش ومش لاقي التوكن في المحفظة: {sig}")
-        post = self.rpc.balance(me)
+            raise TradeError(f"الشراء ما اتأكدش ومش لاقي التوكن في المحفظة (هيظهر في 🧹 لو وصل): {sig}")
+        try:
+            post = self.rpc.balance(me)
+        except solana.RpcError:
+            post = pre - int(amount * L) - 2_500_000          # estimate when the server is busy
         return {"sig": sig, "cost": (pre - post) / L, "tokens": h["amount"] / 10 ** h["decimals"]}
 
     def _close_empty(self) -> float:
@@ -674,24 +734,32 @@ class PumpTrader:
 
     def _live_sell(self, mint: str) -> dict | None:
         cfg, me = self.cfg, self.address()
-        if not self._holding(mint, tries=3):
-            return None
-        pre = self.rpc.balance(me)
+        pre = self._balance_now()
         max_spend = int(cfg["priority_fee_sol"] * L + 0.01 * L)       # a sell must not cost SOL beyond fees
         last = None
         for slip in sorted({cfg["slippage_pct"], max(25, cfg["slippage_pct"] + 10), 40}):
             try:
                 raw = self._portal("sell", mint, "100%", False, slip)
                 sig, ok, err = self._execute(raw, pre, max_spend)
-                if not ok and not (err == "timeout" and not self._holding(mint, tries=3)):
-                    raise TradeError(f"البيع ما اتأكدش ({str(err)[:80]}): {sig}")
-                post = self.rpc.balance(me)
-                return {"sig": sig, "proceeds": (post - pre) / L + self._close_empty()}
+                if not ok:
+                    gone = err == "timeout" and self._holding(mint, tries=3) is None
+                    if not gone:
+                        raise TradeError(f"البيع ما اتأكدش ({str(err)[:80]}): {sig}")
+                try:
+                    post = self.rpc.balance(me)
+                except solana.RpcError:
+                    post = pre
+                self._bal = (time.time(), post / L)
+                refund = self._close_empty() if not self.rpc.busy_at or time.time() - self.rpc.busy_at > 30 else 0.0
+                return {"sig": sig, "proceeds": (post - pre) / L + refund}
             except TradeError as e:
                 last = e
-                if "للأمان" in str(e):
+                if "للأمان" in str(e) or "مشغول" in str(e):
                     raise
                 log.info("pump sell %s with slippage %s failed: %s", short(mint), slip, e)
+                if "المحاكاة" in str(e) or "PumpPortal" in str(e):
+                    if self._holding(mint, tries=2) is None:       # nothing left to sell
+                        return None
         raise last or TradeError("البيع فشل")
 
     def buy(self, ev: dict):
@@ -750,7 +818,7 @@ class PumpTrader:
             if mode == "live":
                 try:
                     res = self._live_sell(mint)
-                except TradeError as e:
+                except (TradeError, solana.RpcError) as e:
                     log.warning("pump sell %s failed: %s", short(mint), e)
                     if reason != "MANUAL" and pos.get("retry") != reason:
                         pos["retry"] = reason                   # manage() keeps trying this exit
@@ -815,27 +883,35 @@ class PumpTrader:
         cfg = self.cfg
         for mode in ("live", "paper"):
             for mint, pos in list(self.positions(mode).items()):
-                if pos.get("retry"):
-                    self.sell(mint, pos["retry"], mode=mode)
-                    continue
-                p = (info.get(mint) or {}).get("price_sol")
-                if p:
-                    self._px[mint] = p
-                    chg = p / pos["entry"] - 1
-                    if chg >= cfg["take_profit_pct"] / 100:
-                        self.sell(mint, "TP", mode=mode)
-                        continue
-                    if chg <= -cfg["stop_loss_pct"] / 100:
-                        self.sell(mint, "SL", mode=mode)
-                        continue
-                if time.time() - pos["opened"] > cfg["max_hold_min"] * 60:
-                    self.sell(mint, "TIME", mode=mode)
+                try:
+                    self._manage_one(mode, mint, pos, info, cfg)
+                except Exception as e:
+                    log.warning("pump manage %s: %s: %s", short(mint), type(e).__name__, str(e)[:150])
+
+    def _manage_one(self, mode: str, mint: str, pos: dict, info: dict, cfg: dict):
+        p = (info.get(mint) or {}).get("price_sol")
+        if p:
+            self._px[mint] = p
+        if pos.get("retry"):
+            return self.sell(mint, pos["retry"], mode=mode)
+        if p:
+            chg = p / pos["entry"] - 1
+            if chg >= cfg["take_profit_pct"] / 100:
+                return self.sell(mint, "TP", mode=mode)
+            if chg <= -cfg["stop_loss_pct"] / 100:
+                return self.sell(mint, "SL", mode=mode)
+        if time.time() - pos["opened"] > cfg["max_hold_min"] * 60:
+            return self.sell(mint, "TIME", mode=mode)
 
     def orphans(self) -> dict:
-        """Tokens in the bot wallet that no open position tracks (e.g. a buy that confirmed late)."""
+        """Tokens in the bot wallet that no open position tracks (e.g. a buy that confirmed late).
+        Cached a minute to spare the server."""
         if not self.address():
             return {}
-        held, _ = self.rpc.token_accounts(self.address())
+        at, held = getattr(self, "_orph", (0.0, None))
+        if held is None or time.time() - at > 60:
+            held, _ = self.rpc.token_accounts(self.address())
+            self._orph = (time.time(), held)
         tracked = set(self.positions("live"))
         return {m: h for m, h in held.items() if m not in tracked}
 
@@ -845,6 +921,7 @@ class PumpTrader:
                 res = self._live_sell(mint)
             except TradeError as e:
                 return f"❌ البيع فشل: {e}"
+            self._orph = (0.0, None)
             if res is None:
                 return "التوكن ده مش في المحفظة."
             storage.log_trade("pump_live", short(mint), "sell", "MANUAL",
@@ -870,14 +947,57 @@ class PumpTrader:
             ok, err = self.rpc.confirm(sig, 60)
             if not ok:
                 raise TradeError(f"التحويل ما اتأكدش ({str(err)[:80]}): {sig}")
-            self._bal = (0.0, None)
+            self._bal = (0.0, self._bal[1])
+            self._bal_at_try = 0.0
             log.info("pump: withdrew %.4f SOL", amount / L)
             return sig, amount / L
+
+    # ---------------- private RPC ----------------
+    def load_rpc(self):
+        try:
+            acct = secrets_store.load_account("live", RPC_VENUE)
+        except Exception:
+            acct = None
+        if acct and acct.get("url"):
+            self.rpc.set_private(acct["url"])
+            log.info("pump: using the saved private Solana RPC")
+
+    @staticmethod
+    def rpc_url_from(text: str) -> str | None:
+        t = (text or "").strip()
+        if t.startswith("https://") and " " not in t:
+            return t
+        if 20 <= len(t) <= 80 and all(c.isalnum() or c == "-" for c in t):
+            return "https://mainnet.helius-rpc.com/?api-key=" + t
+        return None
+
+    def save_rpc(self, text: str) -> tuple[int, str]:
+        url = self.rpc_url_from(text)
+        if not url:
+            raise TradeError("ده مش شكل مفتاح أو رابط RPC")
+        r = requests.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "getSlot"}, timeout=10)
+        out = r.json() if r.ok else {}
+        slot = out.get("result")
+        if not isinstance(slot, int):
+            raise TradeError(f"السيرفر ده مردش صح (HTTP {r.status_code})")
+        where = secrets_store.save_account("live", {"exchange": RPC_VENUE, "url": url})
+        self.rpc.set_private(url)
+        return slot, where
 
     # ---------------- startup checks (no funds involved) ----------------
     def pipeline_check(self):
         """Ask PumpPortal for a tiny buy with a throwaway, empty key, check the transaction
         shape, sign it and simulate it. Nothing is sent. Logged only."""
+        self.load_rpc()
+        for url in self.rpc.urls:
+            try:
+                r = requests.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "getSlot"}, timeout=8)
+                ok = isinstance((r.json() if r.ok else {}).get("result"), int)
+                log.info("pump rpc %s: %s", "private" if url == self.rpc.private else url.split("//")[1].split("/")[0],
+                         "ok" if ok else f"HTTP {r.status_code}")
+            except Exception as e:
+                log.info("pump rpc %s: %s", "private" if url == self.rpc.private else url.split("//")[1].split("/")[0],
+                         type(e).__name__)
         try:
             slot = self.rpc.call("getSlot")
             log.info("pump check: solana rpc ok (%s), slot %s", "public" if self.rpc.public else "custom", slot)

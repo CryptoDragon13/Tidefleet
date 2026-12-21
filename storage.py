@@ -7,8 +7,10 @@ Without DATABASE_URL a local JSON file is used.
 import json
 import logging
 import os
+import queue
 import threading
 import time
+from contextlib import contextmanager
 
 DB = os.getenv("DATABASE_URL")
 _lock = threading.Lock()
@@ -35,9 +37,84 @@ CREATE TABLE IF NOT EXISTS tradebot.trades (
 """
 
 
-def connect():
+_pool = queue.LifoQueue(maxsize=4)     # reused connections: (conn, last_used)
+
+
+def _new_conn():
     import psycopg
-    return psycopg.connect(DB, connect_timeout=8, prepare_threshold=None)
+    return psycopg.connect(DB, connect_timeout=8, prepare_threshold=None, autocommit=True)
+
+
+@contextmanager
+def connect():
+    """A pooled, autocommit connection. Opening a new connection to Supabase costs
+    several network round trips (TLS + auth), so connections are kept and reused."""
+    conn = None
+    try:
+        conn, last = _pool.get_nowait()
+        if conn.closed:
+            conn = None
+        elif time.time() - last > 60:                     # idle a while: make sure it's alive
+            try:
+                conn.execute("SELECT 1")
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+    except queue.Empty:
+        pass
+    if conn is None:
+        conn = _new_conn()
+    ok = False
+    try:
+        yield conn
+        ok = True
+    finally:
+        if ok and not conn.closed:
+            try:
+                _pool.put_nowait((conn, time.time()))
+            except queue.Full:
+                conn.close()
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _retry(fn):
+    """Run fn(db); if the connection died, retry once on a fresh one."""
+    for attempt in (1, 2):
+        try:
+            with connect() as db:
+                return fn(db)
+        except Exception as e:
+            dead = type(e).__name__ in ("OperationalError", "InterfaceError") or "closed" in str(e).lower()
+            if attempt == 2 or not dead:
+                raise
+            log.info("db connection dropped, retrying")
+
+
+def latency_probe() -> str:
+    """Measure the cost of a new connection vs a query on a reused one (logged at startup)."""
+    if not DB:
+        return "no database"
+    t0 = time.time()
+    c = _new_conn()
+    t1 = time.time()
+    c.execute("SELECT 1")
+    t2 = time.time()
+    c.close()
+    with connect() as db:
+        db.execute("SELECT 1")
+    t3 = time.time()
+    with connect() as db:
+        db.execute("SELECT 1")
+    t4 = time.time()
+    return (f"new connection {1000 * (t1 - t0):.0f}ms, query {1000 * (t2 - t1):.0f}ms, "
+            f"pooled query {1000 * (t4 - t3):.0f}ms")
 
 
 def migrate():
@@ -48,8 +125,7 @@ def migrate():
 
 def get(key: str, default=None):
     if DB:
-        with connect() as db:
-            row = db.execute("SELECT value FROM tradebot.kv WHERE key=%s", (key,)).fetchone()
+        row = _retry(lambda db: db.execute("SELECT value FROM tradebot.kv WHERE key=%s", (key,)).fetchone())
         return row[0] if row else default
     with _lock:
         if not os.path.exists("state.json"):
@@ -61,10 +137,9 @@ def get(key: str, default=None):
 def put(key: str, value):
     if DB:
         from psycopg.types.json import Jsonb
-        with connect() as db:
-            db.execute("INSERT INTO tradebot.kv(key,value) VALUES(%s,%s) "
-                       "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()",
-                       (key, Jsonb(value)))
+        _retry(lambda db: db.execute("INSERT INTO tradebot.kv(key,value) VALUES(%s,%s) "
+                                     "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()",
+                                     (key, Jsonb(value))))
         return
     with _lock:
         data = {}
@@ -78,8 +153,7 @@ def put(key: str, value):
 
 def delete(key: str):
     if DB:
-        with connect() as db:
-            db.execute("DELETE FROM tradebot.kv WHERE key=%s", (key,))
+        _retry(lambda db: db.execute("DELETE FROM tradebot.kv WHERE key=%s", (key,)))
         return
     with _lock:
         if os.path.exists("state.json"):
@@ -146,9 +220,8 @@ def check_singleton():
 def log_trade(mode: str, symbol: str, side: str, event: str, data: dict):
     if DB:
         from psycopg.types.json import Jsonb
-        with connect() as db:
-            db.execute("INSERT INTO tradebot.trades(mode,symbol,side,event,data) "
-                       "VALUES(%s,%s,%s,%s,%s)", (mode, symbol, side, event, Jsonb(data)))
+        _retry(lambda db: db.execute("INSERT INTO tradebot.trades(mode,symbol,side,event,data) "
+                                     "VALUES(%s,%s,%s,%s,%s)", (mode, symbol, side, event, Jsonb(data))))
     else:
         hist = get("trade_log", [])
         hist.append({"mode": mode, "symbol": symbol, "side": side, "event": event, **data})

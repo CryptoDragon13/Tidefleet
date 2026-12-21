@@ -80,8 +80,12 @@ class Engine:
         self._btc = None
         self._copy_skip: dict = {}
         self._acct_cache: dict = {}
+        self._ov = None
+        self._paused = None
+        self._snap = None
         self._fng = None
         self._bt_running = False
+        self.last_signals = (0.0, [])
         self._cfg = self.build_cfg()
         self.risk = RiskManager(self)
         self.copy = CopyTrader(self)
@@ -89,10 +93,14 @@ class Engine:
 
     # ---------------- settings ----------------
     def overrides(self) -> dict:
-        try:
-            return storage.get("settings", {}) or {}
-        except Exception:
-            return {}
+        """Settings changed from Telegram. Read from the database once, then kept in memory
+        (this is the only process that writes them)."""
+        if self._ov is None:
+            try:
+                self._ov = storage.get("settings", {}) or {}
+            except Exception:
+                return {}
+        return dict(self._ov)
 
     def build_cfg(self) -> dict:
         cfg = copy.deepcopy(self.base)
@@ -118,6 +126,8 @@ class Engine:
         ov = self.overrides()
         ov[path] = value
         storage.put("settings", ov)
+        self._ov = ov
+        self.invalidate()
         self._cfg = self.build_cfg()
         if path in ("mode", "exchange.id"):
             self.connect()
@@ -130,10 +140,39 @@ class Engine:
         return self.market.quote if self.market else "USDT"
 
     def paused(self) -> bool:
-        return bool(storage.get("paused", False))
+        if self._paused is None:
+            try:
+                self._paused = bool(storage.get("paused", False))
+            except Exception:
+                return False
+        return self._paused
 
     def set_paused(self, value: bool):
         storage.put("paused", bool(value))
+        self._paused = bool(value)
+
+    # ---------------- fast account view (cached a few seconds) ----------------
+    def invalidate(self):
+        self._snap = None
+
+    def account_snapshot(self, max_age: float = 8.0):
+        """(equity, positions, error) for the buttons, without hitting the exchange on
+        every tap."""
+        snap = self._snap
+        if snap and time.time() - snap[0] < max_age:
+            return snap[1], snap[2], snap[3]
+        if self.broker is None:
+            return None, {}, self.status.get("error")
+        try:
+            pos = self.broker.positions()
+            if isinstance(self.broker, PaperBroker):
+                eq = self.broker.st["cash"] + sum(p.get("upnl") or 0 for p in pos.values())
+            else:
+                eq = self.broker.equity()
+            self._snap = (time.time(), eq, pos, None)
+            return eq, pos, None
+        except Exception as e:
+            return None, {}, f"{type(e).__name__}"
 
     def live_allowed(self) -> bool:
         return os.getenv("BOT_LIVE_CONFIRM") == LIVE_CONFIRM
@@ -146,7 +185,7 @@ class Engine:
         venue = venue or self._cfg["exchange"]["id"]
         key = (env, venue)
         hit = self._acct_cache.get(key)
-        if hit and time.time() - hit[0] < 60:
+        if hit and time.time() - hit[0] < 600:
             return hit[1]
         acct = secrets_store.load_account(env, venue)
         if acct is None:
@@ -183,6 +222,7 @@ class Engine:
                         raise RuntimeError("الوضع الحقيقي مقفول: ضيف BOT_LIVE_CONFIRM في Railway Variables")
                     self.broker = LiveBroker(self, self.market, mode, acct)
                 self.status["error"] = None
+                self.invalidate()
                 return True
             except Exception as e:
                 self.broker = None
@@ -324,6 +364,7 @@ class Engine:
                 log.warning("scan %s failed: %s", sym, e)
         found.sort(key=lambda x: x["score"], reverse=True)
         self.status.update(last_scan=time.time(), signals=len(found))
+        self.last_signals = (time.time(), found)
         return found
 
     def resolve_symbol(self, text: str) -> str | None:
@@ -451,6 +492,7 @@ class Engine:
                     self.notify(msg)
                 return msg
             self.risk.mark_trade(sym)
+            self.invalidate()
             storage.log_trade(self.mode, sym, sig["side"], "OPEN",
                               {"entry": fill, "sl": sig["sl"], "tp": sig["tp"], "qty": qty,
                                "lev": lev, "source": source, "setup": sig.get("setup"),
@@ -470,6 +512,8 @@ class Engine:
                 pnl = self.broker.close(sym, reason)
             except Exception as e:
                 return f"❌ فشل قفل {sym}: {e}"
+            finally:
+                self.invalidate()
         return f"✅ قفلت {sym}" + (f" | {pnl:+.2f} {self.quote}" if pnl is not None else "")
 
     def close_all(self) -> str:
@@ -501,6 +545,8 @@ class Engine:
                     positions = self.broker.positions()
                 except Exception as e:
                     log.warning("sync failed: %s", e)
+        if msgs:
+            self.invalidate()
         for m in msgs:
             self.notify(m)
         if not c.get("track_wallets", True) or self.market is None:
@@ -604,6 +650,15 @@ class Engine:
                    "❌ خسرانة في الفترة دي، ماتشغلهاش بفلوس حقيقية بالإعدادات دي")
         lines += ["", verdict, f"⏱ {time.time() - t0:.0f} ثانية. الأداء اللي فات مش ضمان للجاي."]
         return "\n".join(lines)
+
+    def warm_up(self):
+        """Load slow things in the background right after start (accounts, prices, index)."""
+        try:
+            self.connected_venues()
+            self.account_snapshot()
+            self.fear_greed()
+        except Exception as e:
+            log.debug("warm up: %s", e)
 
     def performance_text(self) -> str:
         """Trade journal statistics (Douglas: judge the edge over many trades, not one)."""

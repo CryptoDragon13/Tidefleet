@@ -133,10 +133,14 @@ class Telegram:
                 for u in self.api("getUpdates", offset=offset, timeout=25,
                                   allowed_updates=["message", "callback_query"]):
                     offset = u["update_id"] + 1
+                    t0 = time.time()
                     try:
                         self._dispatch(u)    # in order, so multi-step inputs stay in order
                     except Exception:
                         log.exception("update handling failed")
+                    took = time.time() - t0
+                    what = (u.get("callback_query") or {}).get("data") or "message"
+                    (log.warning if took > 1.5 else log.info)("update %s handled in %.2fs", what, took)
             except Exception as e:
                 log.warning("polling error: %s", e if isinstance(e, RuntimeError) else type(e).__name__)
                 time.sleep(5)

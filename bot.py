@@ -93,11 +93,16 @@ def main():
 
     import secrets_store
     log.info("key storage: %s", secrets_store.self_test())
+    try:
+        log.info("database latency: %s", storage.latency_probe())
+    except Exception as e:
+        log.warning("latency probe failed: %s", e)
     tg = Telegram()
     engine = Engine(base_cfg, notify=tg.notify)
     ENGINE["e"] = engine
     ui = UI(engine, tg)
     tg.start()
+    threading.Thread(target=engine.warm_up, daemon=True).start()
     threading.Thread(target=copy_loop, args=(engine,), daemon=True).start()
     threading.Thread(target=venue_check, daemon=True).start()
     if engine.cfg.get("diagnostics", {}).get("calibrate"):

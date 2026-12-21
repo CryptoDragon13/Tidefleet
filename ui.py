@@ -102,14 +102,13 @@ class UI:
         lines = ["🤖 لوحة التحكم",
                  f"الوضع: {ENV_LABEL[e.mode]} | المنصة: {SUPPORTED.get(ex_id, ex_id)}"]
         if e.broker:
-            try:
-                pos = e.broker.positions()
-                eq = e.broker.equity()
+            eq, pos, err = e.account_snapshot()
+            if err or eq is None:
+                lines.append(f"⚠️ مش قادر أقرا الحساب: {err}")
+            else:
                 upnl = sum(p.get("upnl") or 0 for p in pos.values())
                 lines.append(f"الرصيد: {eq:,.2f} {e.quote} | مفتوح: {upnl:+.2f}")
                 lines.append(f"صفقات مفتوحة: {len(pos)}/{cfg['risk']['max_open_positions']}")
-            except Exception as ex:
-                lines.append(f"⚠️ مش قادر أقرا الحساب: {type(ex).__name__}")
         if e.paused():
             trading = "⏸ متوقف"
         elif not cfg["execution"]["auto_trade"]:
@@ -145,7 +144,9 @@ class UI:
         if not e.broker:
             return self.show("❌ مش متصل بحساب تداول.\n" + str(e.status["error"]),
                              keyboard([self.back()]), mid)
-        pos = e.broker.positions()
+        _, pos, err = e.account_snapshot(max_age=3)
+        if err:
+            return self.show(f"⚠️ مش قادر أقرا الصفقات: {err}", keyboard([[("🔄 تحديث", "m:pos")], self.back()]), mid)
         self.pos_cache = list(pos)
         if not pos:
             return self.show("مفيش صفقات مفتوحة.", keyboard([[("🔄 تحديث", "m:pos")], self.back()]), mid)
@@ -166,7 +167,22 @@ class UI:
         self.show("\n".join(lines), keyboard(rows), mid)
 
     # ---------- scan & analysis ----------
-    def scan(self, mid=None):
+    def _scan_result(self, sigs, when, m):
+        age = f"آخر فحص: {self.t(when)}"
+        if not sigs:
+            return self.show(f"مفيش فرص بالشروط الحالية (المطلوب {self.e.cfg['strategy']['min_score']}/100).\n{age}",
+                             keyboard([[("🔄 فحص دلوقتي", "m:scan_new")], self.back()]), m)
+        lines, rows = [f"🔍 أقوى الفرص ({age}):"], []
+        for i, s in enumerate(sigs[:5], 1):
+            lines.append(f"\n{i}. " + fmt_signal(s))
+            rows.append([(f"✅ افتح {i}. {s['symbol'].split('/')[0]}", f"t:o:{self.remember(s)}")])
+        rows.append([("🔄 فحص دلوقتي", "m:scan_new")] + self.back())
+        self.show("\n".join(lines), keyboard(rows), m)
+
+    def scan(self, mid=None, fresh=False):
+        when, sigs = self.e.last_signals
+        if not fresh and when and time.time() - when < 20 * 60:     # the bot scans every 15 min
+            return self._scan_result(sigs, when, mid)
         m = self.show("⏳ بفحص أعلى العملات سيولة… (حوالي دقيقة)", None, mid)
 
         def job():
@@ -174,16 +190,8 @@ class UI:
                 return self.show("❌ مش متصل بالمنصة: " + str(self.e.status["error"]),
                                  keyboard([self.back()]), m)
             sigs = self.e.scan()[:5]
-            if not sigs:
-                return self.show(f"مفيش فرص بالشروط الحالية (المطلوب "
-                                 f"{self.e.cfg['strategy']['min_score']}/100 مع الترند).",
-                                 keyboard([[("🔄 فحص تاني", "m:scan")], self.back()]), m)
-            lines, rows = ["🔍 أقوى الفرص دلوقتي:"], []
-            for i, s in enumerate(sigs, 1):
-                lines.append(f"\n{i}. " + fmt_signal(s))
-                rows.append([(f"✅ افتح {i}. {s['symbol'].split('/')[0]}", f"t:o:{self.remember(s)}")])
-            rows.append([("🔄 فحص تاني", "m:scan")] + self.back())
-            self.show("\n".join(lines), keyboard(rows), m)
+            return self._scan_result(sigs, time.time(), m)
+
         self.spawn(job)
 
     def ask_symbol(self, mid=None):
@@ -596,6 +604,8 @@ class UI:
                   "m:an": self.ask_symbol, "m:copy": self.copy_view, "m:set": self.settings_view,
                   "m:con": self.connect_view, "m:hist": self.history_view, "m:perf": self.performance_view,
                   "m:know": self.knowledge_view, "m:bt": self.backtest_view}
+        if data == "m:scan_new":
+            return self.scan(mid=mid, fresh=True)
         if data in simple:
             return simple[data](mid=mid)
         if data in ("m:pause", "m:resume"):

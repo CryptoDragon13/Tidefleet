@@ -10,16 +10,15 @@ from exchange import Market
 log = logging.getLogger("calibrate")
 
 BASE2 = {"strategy.range_playbook": False, "risk.reward_risk": 2.5}
+CLEAN = {**BASE2, "strategy.bonus.candle": 0, "strategy.bonus.chart_pattern": 0}
 VARIANTS = {
-    "orig": {},
-    "base2": dict(BASE2),
-    "b2_score75": {**BASE2, "strategy.min_score": 75},
-    "b2_score80": {**BASE2, "strategy.min_score": 80},
-    "b2_pullback": {**BASE2, "strategy.entry_mode": "pullback"},
-    "b2_pb_s60": {**BASE2, "strategy.entry_mode": "pullback", "strategy.min_score": 60},
-    "b2_pb_s75": {**BASE2, "strategy.entry_mode": "pullback", "strategy.min_score": 75},
-    "b2_pb_rr3": {**BASE2, "strategy.entry_mode": "pullback", "risk.reward_risk": 3.0},
-    "b2_pa_light": {**BASE2, "strategy.bonus.candle": 3, "strategy.bonus.chart_pattern": 4},
+    "b2_clean": dict(CLEAN),
+    "b2_clean_pb": {**CLEAN, "strategy.entry_mode": "pullback"},
+    "b2_clean_pb_s60": {**CLEAN, "strategy.entry_mode": "pullback", "strategy.min_score": 60},
+    "4h_clean": {**CLEAN, "tf": "4h"},
+    "4h_clean_pb": {**CLEAN, "strategy.entry_mode": "pullback", "tf": "4h"},
+    "4h_clean_pb_s60": {**CLEAN, "strategy.entry_mode": "pullback", "strategy.min_score": 60, "tf": "4h"},
+    "4h_clean_rr2": {**CLEAN, "risk.reward_risk": 2.0, "tf": "4h"},
 }
 
 
@@ -34,30 +33,33 @@ def calibrate(base_cfg: dict, days: int = 300):
     syms = [m.symbol_for_base(b) for b in ("BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "ADA", "LINK", "AVAX", "LTC")]
     syms = [s for s in syms if s]
     btc = m.symbol_for_base("BTC")
-    data = {s: (backtest.fetch_history(m.ex, s, "1h", days), backtest.fetch_history(m.ex, s, "4h", days + 60))
-            for s in syms}
-    b1, b4 = data[btc]
-    log.info("CALIB data: %d symbols, %d x 1h candles, %.0fs", len(syms), len(b1), time.time() - t0)
+    sets = {}
+    for tf, htf, extra in (("1h", "4h", 60), ("4h", "1d", 400)):
+        sets[tf] = {s: (backtest.fetch_history(m.ex, s, tf, days), backtest.fetch_history(m.ex, s, htf, days + extra))
+                    for s in syms}
+    log.info("CALIB data ready in %.0fs", time.time() - t0)
     for name, ov in VARIANTS.items():
         cfg = copy.deepcopy(base_cfg)
         cfg["risk"]["risk_per_trade_pct"] = 0.01
+        tf = ov.get("tf", "1h")
+        cfg["strategy"]["timeframe"], cfg["strategy"]["htf"] = tf, {"1h": "4h", "4h": "1d"}[tf]
+        htf_min = {"1h": 240, "4h": 1440}[tf]
         for k, v in ov.items():
-            deep_set(cfg, k, v)
+            if k != "tf":
+                deep_set(cfg, k, v)
+        data = sets[tf]
+        b1, b4 = data[btc]
         trades = []
         for s, (l1, l4) in data.items():
-            trades += backtest.run_symbol(l1, l4, cfg, 240, backtest.btc_ctx(l1, b1, b4, 240, s == btc), s)
+            trades += backtest.run_symbol(l1, l4, cfg, htf_min, backtest.btc_ctx(l1, b1, b4, htf_min, s == btc), s)
         sm = backtest.summarize(trades, cfg)
         if not sm:
-            log.info("CALIB %-12s no trades", name)
+            log.info("CALIB %-16s no trades", name)
             continue
         mid = b1.index[len(b1) // 2]
         h1 = backtest.summarize([t for t in trades if t["time"] < mid], cfg)
         h2 = backtest.summarize([t for t in trades if t["time"] >= mid], cfg)
-        log.info("CALIB %-12s ALL %s | H1 avgR=%+.3f pf=%.2f | H2 avgR=%+.3f pf=%.2f", name, _line(name, sm),
-                 h1["avg_r"] if h1 else 0, h1["pf"] if h1 else 0, h2["avg_r"] if h2 else 0, h2["pf"] if h2 else 0)
-        if name in ("base2", "b2_pullback"):
-            for setup, r in sm["by_setup"].head(15).iterrows():
-                log.info("CALIB   setup %-16s n=%3d win=%.0f%% avgR=%+.2f", setup, r["count"], r["win"] * 100, r["mean"])
-            for pb, r in sm["by_playbook"].iterrows():
-                log.info("CALIB   playbook %-8s n=%3d avgR=%+.2f", pb, r["count"], r["mean"])
+        log.info("CALIB %-16s ALL %s | H1 avgR=%+.3f pf=%.2f n=%d | H2 avgR=%+.3f pf=%.2f n=%d", name, _line(name, sm),
+                 h1["avg_r"] if h1 else 0, h1["pf"] if h1 else 0, h1["trades"] if h1 else 0,
+                 h2["avg_r"] if h2 else 0, h2["pf"] if h2 else 0, h2["trades"] if h2 else 0)
     log.info("CALIB done in %.0fs", time.time() - t0)

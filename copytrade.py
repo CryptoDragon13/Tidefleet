@@ -13,15 +13,17 @@ Selection (config: copy):
 Every poll we read each wallet's positions and report what changed:
 a NEW position (or a flip) is an "open" event, a position gone is "close".
 """
-import gc
 import logging
+import multiprocessing as mp
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 import requests
 
 log = logging.getLogger("copytrade")
 
-LEADERBOARD_URL = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
+LEADERBOARD_URL = os.getenv("HL_LEADERBOARD_URL", "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard")
 INFO_URL = "https://api.hyperliquid.xyz/info"
 
 
@@ -42,6 +44,41 @@ def short_addr(a: str) -> str:
     return f"{a[:6]}…{a[-4:]}"
 
 
+def qualify(rows: list, c: dict) -> list[dict]:
+    picked = []
+    for row in rows:
+        try:
+            av = float(row["accountValue"])
+            perf = {wnd: {k: float(v) for k, v in d.items()} for wnd, d in row["windowPerformances"]}
+        except Exception:
+            continue
+        m, wk, al = perf.get("month"), perf.get("week"), perf.get("allTime")
+        if av < c["min_account_value"] or not (m and wk and al):
+            continue
+        if m["pnl"] <= 0 or wk["pnl"] <= 0 or al["pnl"] <= 0:
+            continue
+        if m["roi"] < c["min_roi_month"] or wk["vlm"] <= 0:
+            continue
+        if m["vlm"] / av > c["max_month_turnover"]:
+            continue                      # market maker / HFT, impossible to copy
+        picked.append({"address": row["ethAddress"].lower(), "name": row.get("displayName") or "",
+                       "account": av, "pnl_month": m["pnl"], "roi_month": m["roi"],
+                       "pnl_week": wk["pnl"], "roi_week": wk["roi"],
+                       "pnl_all": al["pnl"], "roi_all": al["roi"]})
+    key = "roi_month" if c.get("rank_by") == "roi_month" else "pnl_month"
+    picked.sort(key=lambda x: x[key], reverse=True)
+    return picked
+
+
+def fetch_qualified(c: dict) -> tuple[int, list[dict]]:
+    """Runs in a short-lived child process: the 40 MB leaderboard is parsed
+    there, so its memory is returned to the system when the child exits."""
+    r = requests.get(LEADERBOARD_URL, timeout=120)
+    r.raise_for_status()
+    picked = qualify(r.json().get("leaderboardRows", []), c)
+    return len(picked), picked[: c["top_wallets"]]
+
+
 class CopyTrader:
     def __init__(self, engine):
         self.e = engine
@@ -51,6 +88,8 @@ class CopyTrader:
         self.last_refresh = 0.0
         self.last_poll = None
         self.error = None
+        self.isolate = True          # parse the big leaderboard in a child process
+        self.last_attempt = 0.0
 
     @property
     def c(self) -> dict:
@@ -64,43 +103,28 @@ class CopyTrader:
         c = self.c
         due = time.time() - self.last_refresh > c["refresh_hours"] * 3600
         manual = [a.lower() for a in c.get("manual_wallets") or []]
-        if not (force or due or not self.wallets):
+        retry_ok = time.time() - self.last_attempt > 600      # after a failure, retry every 10 min
+        if not (force or (due and retry_ok) or (not self.wallets_top() and retry_ok)):
             self._merge(self.wallets_top(), manual, sticky)
             return
+        self.last_attempt = time.time()
         try:
-            r = self.http.get(LEADERBOARD_URL, timeout=120)
-            r.raise_for_status()
-            rows = r.json().get("leaderboardRows", [])
-            picked = []
-            for row in rows:
+            n = top = None
+            if self.isolate:
                 try:
-                    av = float(row["accountValue"])
-                    perf = {wnd: {k: float(v) for k, v in d.items()}
-                            for wnd, d in row["windowPerformances"]}
-                except Exception:
-                    continue
-                m, wk, al = perf.get("month"), perf.get("week"), perf.get("allTime")
-                if av < c["min_account_value"] or not (m and wk and al):
-                    continue
-                if m["pnl"] <= 0 or wk["pnl"] <= 0 or al["pnl"] <= 0:
-                    continue
-                if m["roi"] < c["min_roi_month"] or wk["vlm"] <= 0:
-                    continue
-                if m["vlm"] / av > c["max_month_turnover"]:
-                    continue                      # market maker / HFT, impossible to copy
-                picked.append({"address": row["ethAddress"].lower(),
-                               "name": row.get("displayName") or "", "account": av,
-                               "pnl_month": m["pnl"], "roi_month": m["roi"],
-                               "pnl_week": wk["pnl"], "roi_week": wk["roi"],
-                               "pnl_all": al["pnl"], "roi_all": al["roi"]})
-            del rows
-            gc.collect()
-            key = "roi_month" if c.get("rank_by") == "roi_month" else "pnl_month"
-            picked.sort(key=lambda x: x[key], reverse=True)
-            self._top = picked[: c["top_wallets"]]
+                    with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn")) as pool:
+                        n, top = pool.submit(fetch_qualified, dict(c)).result(timeout=300)
+                except Exception as e:
+                    log.warning("leaderboard child process failed (%s), parsing in-process", type(e).__name__)
+            if top is None:
+                r = self.http.get(LEADERBOARD_URL, timeout=120)
+                r.raise_for_status()
+                picked = qualify(r.json().get("leaderboardRows", []), c)
+                n, top = len(picked), picked[: c["top_wallets"]]
+            self._top = top
             self.last_refresh = time.time()
             self.error = None
-            log.info("leaderboard: %d wallets qualify, tracking top %d", len(picked), len(self._top))
+            log.info("leaderboard: %d wallets qualify, tracking top %d", n, len(top))
         except Exception as e:
             self.error = f"leaderboard: {type(e).__name__}"
             log.warning("leaderboard refresh failed: %s", e)

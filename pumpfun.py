@@ -399,6 +399,15 @@ class PumpTrader:
                 return "الحقيقي مقفول (BOT_LIVE_CONFIRM)"
             if not self.address():
                 return "مفيش محفظة بوت"
+            need = cfg["buy_sol"] + cfg["reserve_sol"]
+            try:
+                bal = self.wallet_balance(max_age=0)
+            except Exception:
+                bal = None
+            if bal is not None and bal < need:
+                self._warn("lowbal", f"💰 pump.fun: رصيد محفظة البوت {bal:.4f} SOL مش كفاية لصفقة جديدة "
+                                     f"(محتاج {need:.3f} SOL). ابعت SOL أو قلّل مبلغ الصفقة من ⚙️.", 3600)
+                return "الرصيد مش كفاية"
         return None
 
     # ---------------- trading ----------------

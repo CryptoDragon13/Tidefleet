@@ -136,7 +136,7 @@ pump:
   mode: paper                # paper | live (live needs BOT_LIVE_CONFIRM + a button in Telegram)
   wallets: []                # followed wallets, added from Telegram
   max_wallets: 20
-  buy_sol: 0.05              # SOL per copied buy
+  buy_sol: 0.02              # SOL per copied buy (0.1 SOL wallet = 3 trades)
   min_leader_buy_sol: 0.5    # ignore smaller buys by the followed wallet (bait / dust)
   min_wallets_agree: 1       # buy only when this many followed wallets bought the same token (15 min)
   max_positions: 3
@@ -147,10 +147,10 @@ pump:
   pump_only: true            # only tokens made on pump.fun (address ends with "pump")
   max_signal_age_sec: 90     # don't copy a buy older than this
   cooldown_min: 60           # don't buy the same token again within an hour
-  daily_loss_trades: 4       # stop new buys for the day after losing 4 x buy_sol
-  reserve_sol: 0.02          # always keep this much SOL for fees
+  daily_loss_trades: 2       # stop new buys for the day after losing 2 x buy_sol
+  reserve_sol: 0.01          # always keep this much SOL for fees
   slippage_pct: 15
-  priority_fee_sol: 0.0005
+  priority_fee_sol: 0.0002   # per transaction; fixed cost matters on small trades
   pool: auto
   poll_sec: 10
   price_check_sec: 15

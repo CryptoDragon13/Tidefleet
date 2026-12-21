@@ -58,6 +58,14 @@ class PumpUI:
                   f"النسخ: {'✅ شغال' if c.get('enabled', True) else '⬜ متوقف'}"]
         if not pf.leaders():
             lines.append("\nℹ️ ضيف محافظ من 👛 المحافظ عشان البوت يبدأ ينسخ.")
+        if mode == "live" and addr:
+            try:
+                bal = pf.wallet_balance()
+            except Exception:
+                bal = None
+            need = c["buy_sol"] + c["reserve_sol"]
+            if bal is not None and bal < need:
+                lines.append(f"💰 ابعت SOL لمحفظة البوت عشان يبدأ (أقل حاجة {need:.3f} SOL لصفقة واحدة).")
         if mode == "live" and not self.e.live_allowed():
             lines.append("🔒 الحقيقي مقفول: BOT_LIVE_CONFIRM مش موجود في Railway Variables.")
         if pf.error:
@@ -84,14 +92,14 @@ class PumpUI:
             except Exception as ex:
                 return self.show(f"❌ مقدرتش أعمل المحفظة: {ex}", keyboard([[("🔙 رجوع", "f:home")]]), m)
             c = self.pump.cfg
-            need = c["buy_sol"] * c["max_positions"] + 0.05
+            need = (c["buy_sol"] + 0.0025) * c["max_positions"] + c["reserve_sol"]
             already = where == "existing"
             self.show(("👛 محفظة البوت موجودة بالفعل:\n" if already else "✅ عملت محفظة البوت على سولانا.\n\n")
                       + f"العنوان (دوس عليه يتنسخ):\n<code>{addr}</code>\n\n"
                       "ابعت عليه SOL على شبكة Solana من Phantom أو من Binance (Withdraw ← SOL ← شبكة Solana)، "
                       "بالمبلغ اللي عايز البوت يتداول بيه بس.\n"
                       f"بالإعدادات الحالية ({c['buy_sol']} SOL × {c['max_positions']} صفقات + رسوم) "
-                      f"محتاج حوالي {need:.2f} SOL.\n\n"
+                      f"محتاج حوالي {need:.2f} SOL على الأقل.\n\n"
                       + ("" if already else f"🔒 المفتاح الخاص متخزن مشفّر في {html.escape(where)} ومش هيظهر في أي مكان.\n")
                       + "💸 السحب بيرجع لعنوانك إنت بس، من زرار 💸 سحب.",
                       keyboard([[("💰 فعّل الحقيقي", "f:m:live")], [("🐸 pump.fun", "f:home")]]), m, html_mode=True)
@@ -224,8 +232,8 @@ class PumpUI:
                  f"وقف يومي بعد خسارة {c['daily_loss_trades']} صفقات ({c['daily_loss_trades'] * b:.2f} SOL)",
                  f"Slippage {c['slippage_pct']}% | رسوم أولوية {c['priority_fee_sol']} SOL"]
         rows = [
-            [(mk(b, 0.02, "💰 0.02"), "s:pump.buy_sol:0.02"), (mk(b, 0.05, "0.05"), "s:pump.buy_sol:0.05"),
-             (mk(b, 0.1, "0.1"), "s:pump.buy_sol:0.1"), (mk(b, 0.25, "0.25 SOL"), "s:pump.buy_sol:0.25")],
+            [(mk(b, 0.02, "💰 0.02"), "s:pump.buy_sol:0.02"), (mk(b, 0.03, "0.03"), "s:pump.buy_sol:0.03"),
+             (mk(b, 0.05, "0.05"), "s:pump.buy_sol:0.05"), (mk(b, 0.1, "0.1 SOL"), "s:pump.buy_sol:0.1")],
             [(mk(tp, 50, "🎯 +50%"), "s:pump.take_profit_pct:50"), (mk(tp, 100, "+100%"), "s:pump.take_profit_pct:100"),
              (mk(tp, 200, "+200%"), "s:pump.take_profit_pct:200")],
             [(mk(sl, 25, "🛑 -25%"), "s:pump.stop_loss_pct:25"), (mk(sl, 40, "-40%"), "s:pump.stop_loss_pct:40"),

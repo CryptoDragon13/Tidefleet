@@ -9,24 +9,29 @@ from exchange import Market
 
 log = logging.getLogger("calibrate")
 
+BASE2 = {"strategy.range_playbook": False, "risk.reward_risk": 2.5}
 VARIANTS = {
-    "base": {},
-    "score60": {"strategy.min_score": 60},
-    "score75": {"strategy.min_score": 75},
-    "score80": {"strategy.min_score": 80},
-    "no_elder_veto": {"strategy.elder_veto": False},
-    "no_range": {"strategy.range_playbook": False},
-    "atr_stop": {"risk.sl_mode": "atr"},
-    "rr1.5": {"risk.reward_risk": 1.5},
-    "rr2.5": {"risk.reward_risk": 2.5},
-    "no_htf_filter": {"strategy.require_htf_trend": False},
+    "orig": {},
+    "base2": dict(BASE2),
+    "b2_score75": {**BASE2, "strategy.min_score": 75},
+    "b2_score80": {**BASE2, "strategy.min_score": 80},
+    "b2_pullback": {**BASE2, "strategy.entry_mode": "pullback"},
+    "b2_pb_s60": {**BASE2, "strategy.entry_mode": "pullback", "strategy.min_score": 60},
+    "b2_pb_s75": {**BASE2, "strategy.entry_mode": "pullback", "strategy.min_score": 75},
+    "b2_pb_rr3": {**BASE2, "strategy.entry_mode": "pullback", "risk.reward_risk": 3.0},
+    "b2_pa_light": {**BASE2, "strategy.bonus.candle": 3, "strategy.bonus.chart_pattern": 4},
 }
 
 
-def calibrate(base_cfg: dict, days: int = 180):
+def _line(name, sm):
+    return (f"trades={sm['trades']:4d} win={sm['win'] * 100:.0f}% avgR={sm['avg_r']:+.3f} pf={sm['pf']:.2f} "
+            f"ret={sm['ret'] * 100:+.0f}% dd={sm['dd'] * 100:.0f}%")
+
+
+def calibrate(base_cfg: dict, days: int = 300):
     t0 = time.time()
     m = Market("binance")
-    syms = [m.symbol_for_base(b) for b in ("BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "ADA", "LINK")]
+    syms = [m.symbol_for_base(b) for b in ("BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "ADA", "LINK", "AVAX", "LTC")]
     syms = [s for s in syms if s]
     btc = m.symbol_for_base("BTC")
     data = {s: (backtest.fetch_history(m.ex, s, "1h", days), backtest.fetch_history(m.ex, s, "4h", days + 60))
@@ -43,12 +48,14 @@ def calibrate(base_cfg: dict, days: int = 180):
             trades += backtest.run_symbol(l1, l4, cfg, 240, backtest.btc_ctx(l1, b1, b4, 240, s == btc), s)
         sm = backtest.summarize(trades, cfg)
         if not sm:
-            log.info("CALIB %-14s no trades", name)
+            log.info("CALIB %-12s no trades", name)
             continue
-        log.info("CALIB %-14s trades=%4d win=%.0f%% avgR=%+.3f pf=%.2f ret=%+.0f%% dd=%.0f%% L/S=%d/%d",
-                 name, sm["trades"], sm["win"] * 100, sm["avg_r"], sm["pf"], sm["ret"] * 100,
-                 sm["dd"] * 100, sm["longs"], sm["shorts"])
-        if name == "base":
+        mid = b1.index[len(b1) // 2]
+        h1 = backtest.summarize([t for t in trades if t["time"] < mid], cfg)
+        h2 = backtest.summarize([t for t in trades if t["time"] >= mid], cfg)
+        log.info("CALIB %-12s ALL %s | H1 avgR=%+.3f pf=%.2f | H2 avgR=%+.3f pf=%.2f", name, _line(name, sm),
+                 h1["avg_r"] if h1 else 0, h1["pf"] if h1 else 0, h2["avg_r"] if h2 else 0, h2["pf"] if h2 else 0)
+        if name in ("base2", "b2_pullback"):
             for setup, r in sm["by_setup"].head(15).iterrows():
                 log.info("CALIB   setup %-16s n=%3d win=%.0f%% avgR=%+.2f", setup, r["count"], r["win"] * 100, r["mean"])
             for pb, r in sm["by_playbook"].iterrows():

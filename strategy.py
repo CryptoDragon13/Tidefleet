@@ -407,6 +407,9 @@ def make_signal(row: pd.Series, pa: dict, cfg: dict, force_side: str | None = No
         dist = (p["target"] - entry) if side == "long" else (entry - p["target"])
         if 1.5 * risk <= dist < abs(tp - entry):
             tp, target_src = p["target"], p["name"]
+    if not force_side and s.get("entry_mode", "any") == "pullback" and \
+            not any(k == "pullback" for k, _ in info["why_bonus"]):
+        return None                                  # only enter on pullbacks inside the trend
     prefix = "L_" if side == "long" else "S_"
     passed = [k for k in FACTORS if prefix + k in row.index and row[prefix + k] >= 0.5]
     setup = "trend"

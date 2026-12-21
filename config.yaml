@@ -136,7 +136,10 @@ pump:
   mode: paper                # paper | live (live needs BOT_LIVE_CONFIRM + a button in Telegram)
   wallets: []                # followed wallets, added from Telegram
   max_wallets: 20
-  buy_sol: 0.02              # SOL per copied buy (0.1 SOL wallet = 3 trades)
+  buy_sol: 0.02              # fixed SOL per trade (used when size_pct is 0)
+  size_pct: 20               # trade size = 20% of the bot's balance: grows after wins, shrinks after losses
+  min_buy_sol: 0.01          # never smaller than this (fees would eat it)
+  max_buy_sol: 0.5
   min_leader_buy_sol: 0.5    # ignore smaller buys by the followed wallet (bait / dust)
   min_wallets_agree: 1       # buy only when this many followed wallets bought the same token (15 min)
   max_positions: 3

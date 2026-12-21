@@ -157,6 +157,31 @@ class PumpTrader:
         self._paper = value
         storage.put("pump:paper_balance", value)
 
+    def equity(self, mode: str | None = None) -> float | None:
+        """Bot balance in SOL: free SOL plus what is in open trades (at cost)."""
+        mode = mode or self.mode
+        in_trades = sum(p["cost"] for p in self.positions(mode).values())
+        if mode == "paper":
+            return self.paper_balance() + in_trades
+        try:
+            bal = self.wallet_balance(max_age=10)
+        except Exception:
+            return None
+        return None if bal is None else bal + in_trades
+
+    def trade_size(self, mode: str | None = None) -> float:
+        """SOL per trade: a share of the bot's balance (grows after wins, shrinks after losses),
+        or the fixed buy_sol when size_pct is 0."""
+        cfg = self.cfg
+        pct = cfg.get("size_pct") or 0
+        if pct <= 0:
+            return cfg["buy_sol"]
+        eq = self.equity(mode)
+        if not eq:
+            return cfg["buy_sol"]
+        size = eq * pct / 100
+        return round(min(max(size, cfg.get("min_buy_sol", 0.01)), cfg.get("max_buy_sol", 0.5)), 4)
+
     # ---------------- state ----------------
     def positions(self, mode: str | None = None) -> dict:
         mode = mode or self.mode
@@ -464,7 +489,8 @@ class PumpTrader:
             return "اتداولت قريب"
         if len(pos) >= cfg["max_positions"]:
             return "وصلت لأقصى عدد صفقات"
-        if self.day_pnl() <= -cfg["daily_loss_trades"] * cfg["buy_sol"]:
+        size = self.trade_size()
+        if self.day_pnl() <= -cfg["daily_loss_trades"] * size:
             return "وقف الخسارة اليومي"
         n = cfg.get("min_wallets_agree", 1)
         if not auto and len(self._buys.get(mint, {})) < n:
@@ -474,7 +500,7 @@ class PumpTrader:
                 return "الحقيقي مقفول (BOT_LIVE_CONFIRM)"
             if not self.address():
                 return "مفيش محفظة بوت"
-            need = cfg["buy_sol"] + cfg["reserve_sol"]
+            need = size + cfg["reserve_sol"]
             try:
                 bal = self.wallet_balance(max_age=0)
             except Exception:
@@ -671,9 +697,10 @@ class PumpTrader:
     def buy(self, ev: dict):
         cfg, mint, mode = self.cfg, ev["mint"], self.mode
         symbol = ev.get("symbol") or short(mint)
+        size = self.trade_size(mode)
         if mode == "live":
             try:
-                res = self._live_buy(mint, cfg["buy_sol"])
+                res = self._live_buy(mint, size)
             except TradeError as e:
                 self.recent[0] = (self.recent[0][0], ev, "❌ الشراء فشل")
                 log.warning("pump buy %s failed: %s", short(mint), e)
@@ -683,9 +710,9 @@ class PumpTrader:
             ref = ev.get("price_sol") or ev["sol"] / ev["tokens"]
             fill = ref * (1 + cfg["paper_cost_pct"] / 100)
             bal = self.paper_balance()
-            if bal < cfg["buy_sol"]:
+            if bal < size:
                 return self._warn("paper_bal", "🧪 pump.fun: الرصيد الورقي خلص.", 3600)
-            cost, tokens, sig = cfg["buy_sol"], cfg["buy_sol"] / fill, None
+            cost, tokens, sig = size, size / fill, None
             self._set_paper(bal - cost)
         if not ev.get("symbol"):
             symbol = (self.token_info([mint]).get(mint) or {}).get("symbol") or symbol

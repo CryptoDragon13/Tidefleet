@@ -134,7 +134,10 @@ class Engine:
     def connect_account(self, exchange_id: str, env: str, key: str, secret: str,
                         password: str | None = None) -> tuple[float, str]:
         """Validate API keys with a balance call, then store them encrypted."""
-        creds = {"exchange": exchange_id, "key": key.strip(), "secret": secret.strip(),
+        secret = secret.strip()
+        if "PRIVATE KEY" in secret:
+            secret += "\n"                      # PEM (Ed25519): ccxt signs with it directly
+        creds = {"exchange": exchange_id, "key": key.strip(), "secret": secret,
                  "password": (password or "").strip() or None}
         ex = make_ccxt(exchange_id, creds, env)
         ex.load_markets()

@@ -1,4 +1,5 @@
 """Telegram control panel: buttons, settings, exchange connection, analysis, copy trading."""
+import html
 import logging
 import re
 import secrets
@@ -63,10 +64,10 @@ class UI:
     def t(self, ts) -> str:
         return datetime.fromtimestamp(ts, self.tz).strftime("%H:%M") if ts else "لسه"
 
-    def show(self, text, kb=None, mid=None):
-        if mid and self.tg.edit(self.tg.chat, mid, text, kb):
+    def show(self, text, kb=None, mid=None, html_mode: bool = False):
+        if mid and self.tg.edit(self.tg.chat, mid, text, kb, html=html_mode):
             return mid
-        return self.tg.send(text, kb)
+        return self.tg.send(text, kb, html=html_mode)
 
     def back(self):
         return [("🏠 الرئيسية", "m:home")]
@@ -355,6 +356,30 @@ class UI:
                   "🔒 هحذف أي رسالة فيها مفتاح أول ما أقراها، والمفاتيح بتتخزن مشفّرة.",
                   keyboard([[("إلغاء", "x:cancel")]]), mid)
 
+    def start_ed25519(self, ex: str, env: str, mid):
+        """Binance: the bot makes an Ed25519 key pair. You register only the PUBLIC key
+        on Binance, so no secret ever passes through Telegram, and Binance allows
+        trading on self-generated keys without a fixed IP."""
+        from cryptography.hazmat.primitives import serialization as ser
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        k = Ed25519PrivateKey.generate()
+        priv = k.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()).decode()
+        pub = k.public_key().public_bytes(ser.Encoding.PEM, ser.PublicFormat.SubjectPublicKeyInfo).decode()
+        self.state = {"name": "keys", "mode": "ed25519", "step": "key", "exchange": ex, "env": env,
+                      "data": {"secret": priv}, "expires": time.time() + 1800}
+        self.show(f"🔐 ربط Binance (ال{ENV_LABEL[env]}) بمفتاح Ed25519\n\n"
+                  "عملتلك مفتاح أمان. الجزء السري فاضل عندي ومش هيتبعت لأي حد، "
+                  "وإنت هتدي Binance الجزء العام بس:\n\n"
+                  "1. اتأكد إن حساب العقود (Futures) مفعّل على Binance الأول.\n"
+                  "2. من موقع Binance: الحساب ← API Management ← Create API ← <b>Self-generated</b>.\n"
+                  "3. الصق المفتاح العام ده (دوس عليه يتنسخ):\n"
+                  f"<pre>{html.escape(pub.strip())}</pre>\n"
+                  "4. فعّل <b>Enable Futures</b> بس، وسيب السحب (Withdrawals) مقفول.\n"
+                  "5. Binance هيديك API Key، ابعتهولي هنا.\n\n"
+                  "⏳ المفتاح ده صالح 30 دقيقة. لو لغيت، هعملك واحد جديد.",
+                  keyboard([[("🔑 عندي مفتاح عادي و IP ثابت", f"c:h:{ex}:{env}")],
+                            [("إلغاء", "x:cancel")]]), mid, html_mode=True)
+
     def on_keys_input(self, msg):
         st = self.state
         text = (msg.get("text") or "").strip()
@@ -364,7 +389,9 @@ class UI:
         if not text or " " in text or len(text) < 8:
             return self.tg.send("❌ ده مش شكل مفتاح، ابعته تاني." + warn, cancel)
         st["data"][st["step"]] = text
-        if st["step"] == "key":
+        if st["step"] == "key" and st.get("mode") == "ed25519":
+            pass                                   # private key already made by the bot
+        elif st["step"] == "key":
             st["step"] = "secret"
             return self.tg.send("✅ استلمت الـ API Key ومسحت الرسالة.\nابعت الـ Secret Key دلوقتي." + warn, cancel)
         if st["step"] == "secret" and st["exchange"] in NEEDS_PASSWORD:
@@ -372,12 +399,20 @@ class UI:
             return self.tg.send("✅ استلمت الـ Secret.\nابعت الـ Passphrase اللي عملتها مع المفتاح." + warn, cancel)
         self.state = None
         data, ex, env = st["data"], st["exchange"], st["env"]
+        priv = data.get("secret") if st.get("mode") == "ed25519" else None
         m = self.tg.send("⏳ بتأكد من المفاتيح مع المنصة…" + warn)
 
         def job():
             try:
                 usdt, where = self.e.connect_account(ex, env, data["key"], data["secret"], data.get("password"))
             except Exception as err:
+                if priv:      # keep the same key pair so the user can fix permissions and resend
+                    self.state = {"name": "keys", "mode": "ed25519", "step": "key", "exchange": ex,
+                                  "env": env, "data": {"secret": priv}, "expires": time.time() + 1800}
+                    return self.show(f"❌ Binance رفض المفتاح:\n{type(err).__name__}: {str(err)[:150]}\n\n"
+                                     "اتأكد إنك لصقت المفتاح العام كامل وفعّلت Enable Futures، "
+                                     "وبعدين ابعتلي الـ API Key تاني (نفس المفتاح العام لسه شغال).",
+                                     keyboard([[("إلغاء", "x:cancel")]]), m)
                 return self.show(f"❌ المنصة رفضت المفاتيح أو حصل خطأ:\n{type(err).__name__}: {str(err)[:150]}\n\n"
                                  f"اتأكد إن المفتاح {ENV_LABEL[env]} ومن {SUPPORTED[ex]}، وإن صلاحية Futures مفعّلة.",
                                  keyboard([[("🔁 جرّب تاني", f"c:e:{ex}:{env}")], self.back()]), m)
@@ -454,7 +489,9 @@ class UI:
         if p[0] == "c" and len(p) >= 3:
             if p[1] == "x" and p[2] in SUPPORTED:
                 return self.choose_env(p[2], mid)
-            if p[1] == "e" and len(p) == 4 and p[2] in SUPPORTED and p[3] in ("testnet", "live"):
+            if p[1] in ("e", "h") and len(p) == 4 and p[2] in SUPPORTED and p[3] in ("testnet", "live"):
+                if p[1] == "e" and p[2] == "binance" and p[3] == "live":
+                    return self.start_ed25519(p[2], p[3], mid)
                 return self.start_keys(p[2], p[3], mid)
             if p[1] == "d" and p[2] in ("testnet", "live"):
                 return self.show(f"متأكد تفصل الحساب ال{ENV_LABEL[p[2]]}؟ المفاتيح هتتمسح من التخزين.",

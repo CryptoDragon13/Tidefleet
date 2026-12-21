@@ -262,11 +262,40 @@ class LiveBroker:
         return out
 
     def _cancel_all(self, sym):
+        if self.ex.id == "binance":     # conditional (SL/TP) orders live in the Algo service
+            try:
+                self.ex.request("algoOpenOrders", "fapiPrivate", "DELETE",
+                                {"symbol": self.ex.market(sym)["id"]})
+            except Exception as e:
+                log.debug("cancel algo orders %s: %s", sym, e)
         for params in ({}, {"trigger": True}, {"stop": True}):
             try:
                 self.ex.cancel_all_orders(sym, params)
             except Exception:
                 pass
+
+    def _binance_protect(self, sym, close_o, kind, trigger):
+        """Binance USDⓈ-M moved STOP_MARKET / TAKE_PROFIT_MARKET to POST /fapi/v1/algoOrder.
+        closePosition=true closes the whole position when triggered."""
+        return self.ex.request("algoOrder", "fapiPrivate", "POST", {
+            "algoType": "CONDITIONAL", "symbol": self.ex.market(sym)["id"],
+            "side": close_o.upper(), "type": kind,
+            "triggerPrice": self.ex.price_to_precision(sym, trigger),
+            "closePosition": "true", "workingType": "MARK_PRICE"})
+
+    def _protect(self, sym, close_o, amount, sl_p, tp_p):
+        if self.ex.id == "binance":
+            try:
+                self._binance_protect(sym, close_o, "STOP_MARKET", sl_p)
+                self._binance_protect(sym, close_o, "TAKE_PROFIT_MARKET", tp_p)
+                return
+            except Exception as e:
+                log.warning("binance algo order failed (%s), trying unified order", e)
+                self._cancel_all(sym)
+        self.ex.create_order(sym, "market", close_o, amount, None,
+                             {"stopLossPrice": sl_p, "reduceOnly": True})
+        self.ex.create_order(sym, "market", close_o, amount, None,
+                             {"takeProfitPrice": tp_p, "reduceOnly": True})
 
     def open(self, sym, side, qty, lev, sl, tp, source="analysis", leaders=None) -> float:
         if sym not in self.ex.markets:
@@ -296,10 +325,7 @@ class LiveBroker:
         close_o = "sell" if side == "long" else "buy"
         order = self.ex.create_order(sym, "market", side_o, amount)
         try:   # stop loss and take profit live ON the exchange
-            self.ex.create_order(sym, "market", close_o, amount, None,
-                                 {"stopLossPrice": sl_p, "reduceOnly": True})
-            self.ex.create_order(sym, "market", close_o, amount, None,
-                                 {"takeProfitPrice": tp_p, "reduceOnly": True})
+            self._protect(sym, close_o, amount, sl_p, tp_p)
         except Exception as e:
             log.error("SL/TP failed for %s: %s", sym, type(e).__name__)
             try:

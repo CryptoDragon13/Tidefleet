@@ -44,13 +44,15 @@ class Telegram:
             raise RuntimeError(f"Telegram {method} HTTP {r.status_code} {desc}"[:200])
         return r.json()["result"]
 
-    def send(self, text: str, kb=None, chat=None) -> int | None:
+    def send(self, text: str, kb=None, chat=None, html: bool = False) -> int | None:
         target = chat or self.chat
         if not (self.enabled and target):
             log.info(text.replace("\n", " | ")[:300])
             return None
         try:
             kw = {"chat_id": target, "text": text[:4000], "disable_web_page_preview": True}
+            if html:
+                kw["parse_mode"] = "HTML"
             if kb:
                 kw["reply_markup"] = kb
             return self.api("sendMessage", **kw)["message_id"]
@@ -61,10 +63,12 @@ class Telegram:
     def notify(self, text: str):
         self.send(text)
 
-    def edit(self, chat, message_id, text: str, kb=None) -> bool:
+    def edit(self, chat, message_id, text: str, kb=None, html: bool = False) -> bool:
         try:
             kw = {"chat_id": chat, "message_id": message_id, "text": text[:4000],
                   "disable_web_page_preview": True}
+            if html:
+                kw["parse_mode"] = "HTML"
             if kb:
                 kw["reply_markup"] = kb
             self.api("editMessageText", **kw)

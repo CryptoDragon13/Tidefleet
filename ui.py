@@ -48,7 +48,8 @@ SETTING_TYPES = {
 }
 EVENT_LABEL = {"OPEN": "🟢 فتح", "TP": "🎯 هدف", "SL": "🛑 وقف", "CLOSED": "🔔 اتقفلت",
                "MANUAL": "✋ قفل يدوي", "LEADERS_EXIT": "🐋 قفل مع المحافظ", "BACKUP_SL": "⚠️ حماية",
-               "LEADER": "🐋 المحفظة باعت", "TIME": "⏰ خلص الوقت", "GONE": "❔ مش في المحفظة"}
+               "LEADER": "🐋 المحفظة باعت", "TIME": "⏰ خلص الوقت", "GONE": "❔ مش في المحفظة",
+               "GOAL": "🏁 هدف الربح"}
 MODE_LABEL = {**ENV_LABEL, "pump_paper": "🐸🧪 ورقي", "pump_live": "🐸💰 حقيقي"}
 
 
@@ -610,6 +611,8 @@ class UI(PumpUI):
                 return self.pump_wd_input(text)
             if st["name"] == "pump_key":
                 return self.pump_key_input(msg)
+            if st["name"] == "pump_goal":
+                return self.pump_goal_input(text)
         self.state = None
         cmd = text.split()[0].split("@")[0].lower() if text else ""
         if cmd == "/positions":

@@ -8,6 +8,19 @@ from pumpfun import EXIT_LABEL, TradeError, short
 from telegram_bot import keyboard
 
 PUMP_MODE = {"paper": "🧪 ورقي (فلوس وهمية)", "live": "💰 حقيقي"}
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫", "01234567890123456789.")
+
+
+def parse_usd(text: str) -> float | None:
+    """'100', '100$', '$ 100', '١٠٠ دولار' -> 100.0"""
+    t = (text or "").translate(_DIGITS)
+    for junk in ("$", "دولار", "usd", "USD", ",", "،"):
+        t = t.replace(junk, "")
+    try:
+        v = float(t.strip())
+    except ValueError:
+        return None
+    return v if 1 <= v <= 1_000_000 else None
 
 
 def _ago(ts) -> str:
@@ -56,6 +69,14 @@ class PumpUI:
                   f"كل صفقة {c['buy_sol']} SOL | بيع عند +{c['take_profit_pct']}% أو -{c['stop_loss_pct']}%"
                   + (" أو لما المحفظة تبيع" if c.get("sell_with_leader", True) else ""),
                   f"النسخ: {'✅ شغال' if c.get('enabled', True) else '⬜ متوقف'}"]
+        gs = pf.goal_status()
+        if gs and gs.get("mode") == mode:
+            if gs["done"]:
+                lines.append(f"🎯 الهدف ${gs['usd']:,.0f}: ✅ وصلت له. البوت واقف عن الشراء لحد ما تحط هدف جديد.")
+            elif gs["pnl_usd"] is not None:
+                lines.append(f"🎯 الهدف: ${gs['usd']:,.0f} | وصلت: {gs['pnl_usd']:+,.2f}$ ({gs['pct']:.0f}%)")
+            else:
+                lines.append(f"🎯 الهدف: ${gs['usd']:,.0f} | وصلت: {gs['pnl_sol']:+.4f} SOL")
         if not pf.leaders():
             lines.append("\nℹ️ ضيف محافظ من 👛 المحافظ عشان البوت يبدأ ينسخ.")
         if mode == "live" and addr:
@@ -75,7 +96,8 @@ class PumpUI:
             rows.append([("👛 اعمل محفظة البوت", "f:new")])
         rows += [[("📈 الصفقات", "f:p"), ("👛 المحافظ", "f:w")],
                  [("⚙️ الإعدادات", "f:s"), ("🔄 تحديث", "f:home")],
-                 [("💸 سحب", "f:wd"), ("🧾 السجل", "f:h")],
+                 [("🎯 هدف الربح", "f:g"), ("💸 سحب", "f:wd")],
+                 [("🧾 السجل", "f:h")],
                  [(("✓ " if mode == "paper" else "") + "🧪 ورقي", "f:m:paper"),
                   (("✓ " if mode == "live" else "") + "💰 حقيقي", "f:m:live")],
                  [("⏸ وقّف النسخ" if c.get("enabled", True) else "▶️ شغّل النسخ", "s:pump.enabled:t")],
@@ -274,6 +296,51 @@ class PumpUI:
         self.e.set("pump.mode", mode)
         self.pump_home(mid, header="✅ نسخ pump.fun بقى بفلوس حقيقية." if mode == "live" else "")
 
+    # ---------- profit goal ----------
+    def pump_goal_view(self, mid=None, header: str = ""):
+        pf, c = self.pump, self.pump.cfg
+        gs, px = pf.goal_status(), pf.sol_usd()
+        lines = ([header, ""] if header else []) + [
+            "🎯 هدف الربح",
+            "البوت مش بيقدر يختار عملات هتجيب مبلغ معيّن، ومحدش يقدر يتوقع عملات الميم. "
+            "الهدف بيحدد للبوت إمتى يقف: لما الربح من الصفقات المقفولة يوصل للرقم ده، "
+            "بيبطّل يشتري وبيبيع الصفقات المفتوحة، وبعدها إنت تسحب.", ""]
+        win = c["buy_sol"] * c["take_profit_pct"] / 100
+        loss = c["buy_sol"] * c["stop_loss_pct"] / 100
+        if px:
+            lines += [f"سعر SOL دلوقتي: ${px:,.2f}",
+                      f"بالإعدادات الحالية ({c['buy_sol']} SOL في الصفقة):",
+                      f"• الصفقة الكسبانة عند +{c['take_profit_pct']}% بتجيب حوالي {win:.3f} SOL ≈ ${win * px:,.2f}",
+                      f"• الخسرانة عند -{c['stop_loss_pct']}% بتاكل حوالي {loss:.3f} SOL ≈ ${loss * px:,.2f}",
+                      "(قبل الرسوم)", ""]
+        if gs and gs.get("mode") == pf.mode:
+            if gs["done"]:
+                lines.append(f"✅ وصلت للهدف ${gs['usd']:,.0f}. البوت واقف عن الشراء. حط هدف جديد عشان يكمّل.")
+            else:
+                got = f"{gs['pnl_usd']:+,.2f}$ ({gs['pct']:.0f}%)" if gs["pnl_usd"] is not None else \
+                    f"{gs['pnl_sol']:+.4f} SOL"
+                lines.append(f"الهدف الحالي: ${gs['usd']:,.0f} | وصلت: {got}")
+                if px and win > 0:
+                    left = max(0.0, gs["usd"] - (gs["pnl_usd"] or 0))
+                    n = int(-(-left // (win * px)))
+                    lines.append(f"الباقي محتاج حوالي {n} صفقة كسبانة صافية (يعني زيادة عن عدد الخسرانة).")
+        else:
+            lines.append("مفيش هدف دلوقتي: البوت بيفضل شغال لحد ما توقفه.")
+        rows = [[("$10", "f:gs:10"), ("$25", "f:gs:25"), ("$50", "f:gs:50"), ("$100", "f:gs:100")],
+                [("✏️ رقم تاني", "f:gc")]]
+        if gs:
+            rows.append([("🗑 من غير هدف", "f:gx")])
+        rows.append([("🐸 pump.fun", "f:home")])
+        self.show("\n".join(lines), keyboard(rows), mid)
+
+    def pump_goal_input(self, text: str):
+        self.state = None
+        v = parse_usd(text)
+        if v is None:
+            return self.tg.send("❌ اكتب رقم بالدولار، مثلًا 100", keyboard([[("🎯 هدف الربح", "f:g")]]))
+        self.pump.set_goal(v)
+        self.pump_goal_view(header=f"✅ الهدف بقى ${v:,.0f}.")
+
     # ---------- withdraw ----------
     def pump_withdraw(self, mid=None):
         pf = self.pump
@@ -338,6 +405,20 @@ class PumpUI:
             return self.pump_history(mid)
         if a in ("m", "mok") and len(p) == 3:
             return self.pump_mode(p[2], mid, confirmed=a == "mok")
+        if a == "g":
+            return self.pump_goal_view(mid)
+        if a == "gs" and len(p) == 3:
+            v = parse_usd(p[2])
+            if v:
+                pf.set_goal(v)
+                return self.pump_goal_view(mid, header=f"✅ الهدف بقى ${v:,.0f}.")
+            return self.pump_goal_view(mid)
+        if a == "gc":
+            self.state = {"name": "pump_goal", "expires": time.time() + 300}
+            return self.show("اكتب هدف الربح بالدولار (مثلًا 100):", keyboard([[("إلغاء", "x:cancel")]]), mid)
+        if a == "gx":
+            pf.set_goal(None)
+            return self.pump_goal_view(mid, header="تمام، شلت الهدف.")
         if a == "wa":
             self.state = {"name": "pump_wallet", "expires": time.time() + 300}
             return self.show("ابعت عنوان محفظة سولانا اللي عايز البوت ينسخ صفقاتها.",

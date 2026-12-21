@@ -32,7 +32,7 @@ ST_LEADERBOARD = "https://data.solanatracker.io/v2/pnl/leaderboard/top"
 VENUE, ST_VENUE = "pumpfun", "solanatracker"
 L = solana.LAMPORTS
 EXIT_LABEL = {"TP": "🎯 هدف", "SL": "🛑 وقف", "LEADER": "🐋 المحفظة باعت", "TIME": "⏰ خلص الوقت",
-              "MANUAL": "✋ يدوي", "GONE": "❔ التوكن مش في المحفظة"}
+              "MANUAL": "✋ يدوي", "GONE": "❔ التوكن مش في المحفظة", "GOAL": "🏁 وصلت لهدف الربح"}
 
 
 class TradeError(Exception):
@@ -70,6 +70,8 @@ class PumpTrader:
         self._paper = None                        # in-memory copies (this process is the only writer)
         self._day = {}
         self._bal = (0.0, None)
+        self._goal = None
+        self._solusd = None
 
     # ---------------- settings ----------------
     @property
@@ -215,6 +217,65 @@ class PumpTrader:
                 out[base] = {"price_sol": price, "symbol": (p.get("baseToken") or {}).get("symbol") or short(base),
                              "liq": liq, "mcap": p.get("marketCap") or p.get("fdv")}
         return out
+
+    def sol_usd(self) -> float | None:
+        """SOL price in dollars (most liquid SOL/USDC or SOL/USDT pair on DexScreener), cached 2 minutes."""
+        if self._solusd and time.time() - self._solusd[0] < 120:
+            return self._solusd[1]
+        try:
+            r = self.http.get(DEX + solana.WSOL, timeout=15)
+            pairs = r.json() if r.status_code == 200 else []
+            best = None
+            for p in pairs if isinstance(pairs, list) else []:
+                if (p.get("baseToken") or {}).get("address") != solana.WSOL:
+                    continue
+                if (p.get("quoteToken") or {}).get("symbol") not in ("USDC", "USDT"):
+                    continue
+                liq = float((p.get("liquidity") or {}).get("usd") or 0)
+                px = float(p.get("priceUsd") or 0)
+                if px > 0 and (best is None or liq > best[0]):
+                    best = (liq, px)
+            if best:
+                self._solusd = (time.time(), best[1])
+        except Exception as e:
+            log.info("sol price: %s", type(e).__name__)
+        return self._solusd[1] if self._solusd else None
+
+    # ---------------- profit goal ----------------
+    def goal(self) -> dict | None:
+        if self._goal is None:
+            self._goal = storage.get("pump:goal") or {}
+        return self._goal or None
+
+    def set_goal(self, usd: float | None):
+        if usd is None:
+            self._goal = {}
+            storage.delete("pump:goal")
+            return
+        self._goal = {"usd": float(usd), "since": time.time(), "pnl_sol": 0.0, "mode": self.mode, "done": False}
+        storage.put("pump:goal", self._goal)
+
+    def goal_status(self) -> dict | None:
+        g = self.goal()
+        if not g:
+            return None
+        px = self.sol_usd()
+        pnl_usd = g["pnl_sol"] * px if px else None
+        return {**g, "pnl_usd": pnl_usd, "pct": (pnl_usd / g["usd"] * 100) if pnl_usd is not None else None}
+
+    def _goal_update(self, mode: str, pnl: float) -> bool:
+        """Add a closed trade's result to the goal. True if this trade reached the goal."""
+        g = self.goal()
+        if not g or g.get("mode") != mode:
+            return False
+        g["pnl_sol"] = g.get("pnl_sol", 0.0) + pnl
+        just = False
+        if not g.get("done"):
+            px = self.sol_usd()
+            if px and g["pnl_sol"] * px >= g["usd"]:
+                g["done"], g["done_at"], just = True, time.time(), True
+        storage.put("pump:goal", g)
+        return just
 
     # ---------------- wallet discovery (optional) ----------------
     def discovered(self) -> list[dict]:
@@ -382,6 +443,9 @@ class PumpTrader:
                 self._buys.pop(m)
         if not cfg.get("enabled", True):
             return "النسخ متوقف"
+        g = self.goal()
+        if g and g.get("done") and g.get("mode") == self.mode:
+            return "وصلت لهدف الربح 🎉"
         if self.e.paused():
             return "التداول متوقف"
         cool = storage.get("pump:cool", {}) or {}
@@ -575,6 +639,7 @@ class PumpTrader:
             self.positions(mode).pop(mint, None)
             self._save_positions(mode)
             self._add_day_pnl(mode, pnl)
+            reached = self._goal_update(mode, pnl)
             storage.log_trade(f"pump_{mode}", pos["symbol"], "sell", reason,
                               {"mint": mint, "sol": proceeds, "pnl_sol": pnl, "pct": pct, "sig": sig,
                                "source": "pump"})
@@ -583,6 +648,16 @@ class PumpTrader:
                     f"{'✅' if pnl >= 0 else '🔻'} {pnl:+.4f} SOL ({pct:+.0f}%)"
                     + (f"\nsolscan.io/tx/{sig}" if sig else ""))
             self.e.notify(text)
+            if reached:
+                g = self.goal_status()
+                left = list(self.positions(mode))
+                usd = f" (≈ ${g['pnl_usd']:,.2f})" if g.get("pnl_usd") is not None else ""
+                self.e.notify(f"🎉 pump.fun وصل لهدف الربح ${g['usd']:,.0f}!\n"
+                              f"الربح من ساعة ما حطيت الهدف: {g['pnl_sol']:+.4f} SOL{usd}\n"
+                              "وقفت الشراء" + (f" وهبيع الـ {len(left)} صفقات المفتوحة" if left else "") +
+                              ". تقدر تسحب من 💸 سحب، أو تحط هدف جديد من 🎯.")
+                for m in left:
+                    self.sell(m, "GOAL", mode=mode)
             return text
 
     def sell_all(self) -> str:
@@ -689,6 +764,6 @@ class PumpTrader:
             log.info("pump check: pumpportal ok, tx v%s keys=%d signed; simulation (empty wallet) -> %s",
                      info["version"], len(info["keys"]), str(sim["err"])[:120])
             px = self.token_info([mint]).get(mint)
-            log.info("pump check: dexscreener %s", "ok" if px else "no price")
+            log.info("pump check: dexscreener %s, SOL $%s", "ok" if px else "no price", self.sol_usd())
         except Exception as e:
             log.warning("pump check failed: %s: %s", type(e).__name__, str(e)[:200])

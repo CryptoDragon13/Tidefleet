@@ -102,14 +102,25 @@ def main():
     cfg = load_config(args.config)
 
     health_server()
-    storage.migrate()
-    ex = Exchange(cfg)
-    broker = PaperBroker(cfg, ex) if cfg["mode"] == "paper" else ex
+    try:
+        storage.migrate()
+    except Exception as e:
+        log.error("database migrate failed: %s", type(e).__name__)
+        STATUS["last_error"] = f"Database: {type(e).__name__}"
     risk = RiskManager(cfg)
     tg = Telegram()
+    ctx = {}
+
+    def need_exchange():
+        if "broker" not in ctx:
+            raise RuntimeError("لسه مش متصل بالمنصة: " + str(STATUS["last_error"]))
+        return ctx["ex"], ctx["broker"]
 
     @tg.command("/status")
     def _status():
+        if "broker" not in ctx:
+            return f"⏳ البوت شغال بس لسه مش متصل بالمنصة {cfg['exchange']['id']}\nالسبب: {STATUS['last_error']}"
+        broker = ctx["broker"]
         paused = storage.get("paused", False)
         last = time.strftime("%H:%M UTC", time.gmtime(STATUS["last_scan"])) if STATUS["last_scan"] else "لسه"
         return (f"الوضع: {cfg['mode']} | المنصة: {cfg['exchange']['id']}\n"
@@ -121,11 +132,11 @@ def main():
 
     @tg.command("/positions")
     def _positions():
-        return fmt_positions(broker.open_positions())
+        return fmt_positions(need_exchange()[1].open_positions())
 
     @tg.command("/scan")
     def _scan():
-        sigs = scan(ex, cfg)[:5]
+        sigs = scan(need_exchange()[0], cfg)[:5]
         return "\n\n".join(fmt(s) for s in sigs) if sigs else "مفيش فرص بالشروط الحالية."
 
     @tg.command("/history")
@@ -148,6 +159,27 @@ def main():
 
     tg.start()
     tg.send(f"🤖 البوت اشتغل | mode={cfg['mode']} | {cfg['exchange']['id']}\nاكتب /help للأوامر")
+
+    # connect to the exchange without crashing (Telegram keeps answering meanwhile)
+    warned = False
+    while "broker" not in ctx:
+        try:
+            ex = Exchange(cfg)
+            ctx["ex"] = ex
+            ctx["broker"] = PaperBroker(cfg, ex) if cfg["mode"] == "paper" else ex
+            STATUS["last_error"] = None
+            tg.send(f"✅ اتصلت بـ {cfg['exchange']['id']}")
+        except BaseException as e:
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            STATUS["last_error"] = f"{type(e).__name__}: {e}"[:300]
+            log.error("exchange connect failed: %s", STATUS["last_error"])
+            if not warned:
+                tg.send(f"⚠️ مش قادر أتصل بالمنصة {cfg['exchange']['id']}:\n{STATUS['last_error']}\n"
+                        "لو الخطأ 451 أو 403 غيّر Region في Railway أو EXCHANGE_ID. هحاول تاني كل دقيقة.")
+                warned = True
+            time.sleep(60)
+    ex, broker = ctx["ex"], ctx["broker"]
 
     while True:
         try:

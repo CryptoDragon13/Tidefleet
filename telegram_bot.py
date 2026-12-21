@@ -101,11 +101,20 @@ class Telegram:
                         threading.Thread(target=self._handle, args=(u["message"],),
                                          daemon=True).start()
             except Exception as e:
-                log.warning("polling error: %s", type(e).__name__)
+                log.warning("polling error: %s", e if isinstance(e, RuntimeError) else type(e).__name__)
                 time.sleep(5)
 
+    def _run(self):
+        while not self.token:  # Vault may be unreachable for a moment; keep trying
+            log.warning("No Telegram token yet (TELEGRAM_TOKEN or Vault BOT_TOKEN); retry in 30s")
+            time.sleep(30)
+            self.token = os.getenv("TELEGRAM_TOKEN") or storage.vault_secret("BOT_TOKEN")
+        try:
+            me = self._call("getMe")
+            log.info("Telegram connected as @%s", me.get("username"))
+        except Exception as e:
+            log.error("Telegram token rejected: %s", e)
+        self._poll()
+
     def start(self):
-        if not self.enabled:
-            log.warning("No Telegram token (TELEGRAM_TOKEN or Vault BOT_TOKEN); alerts disabled")
-            return
-        threading.Thread(target=self._poll, daemon=True).start()
+        threading.Thread(target=self._run, daemon=True).start()

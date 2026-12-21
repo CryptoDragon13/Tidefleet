@@ -5,6 +5,7 @@ On Railway the disk is wiped on every deploy, so when DATABASE_URL is set
 Without DATABASE_URL a local JSON file is used.
 """
 import json
+import logging
 import os
 import threading
 
@@ -101,6 +102,9 @@ def vault_secret(name: str) -> str:
         with connect() as db:
             row = db.execute("SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name=%s",
                              (name,)).fetchone()
+        if not row:
+            logging.getLogger("storage").warning("Vault secret %s not found", name)
         return (row[0] or "").strip() if row else ""
-    except Exception:
+    except Exception as e:
+        logging.getLogger("storage").warning("Vault read failed: %s", type(e).__name__)
         return ""

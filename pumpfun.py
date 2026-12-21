@@ -28,6 +28,8 @@ log = logging.getLogger("pump")
 PORTAL = "https://pumpportal.fun/api/trade-local"
 DEX = "https://api.dexscreener.com/tokens/v1/solana/"
 DEX_BOOSTS = "https://api.dexscreener.com/token-boosts/top/v1"
+DEX_BOOSTS_LATEST = "https://api.dexscreener.com/token-boosts/latest/v1"
+DEX_PROFILES = "https://api.dexscreener.com/token-profiles/latest/v1"
 ST_LEADERBOARD = "https://data.solanatracker.io/v2/pnl/leaderboard/top"
 VENUE, ST_VENUE = "pumpfun", "solanatracker"
 L = solana.LAMPORTS
@@ -72,6 +74,8 @@ class PumpTrader:
         self._bal = (0.0, None)
         self._goal = None
         self._solusd = None
+        self._auto_at = 0.0
+        self.auto_last = (0.0, [])                # last scan: [(mint, info, reason or None)]
 
     # ---------------- settings ----------------
     @property
@@ -215,7 +219,7 @@ class PumpTrader:
                 if price <= 0 or (base in out and out[base]["liq"] >= liq):
                     continue
                 out[base] = {"price_sol": price, "symbol": (p.get("baseToken") or {}).get("symbol") or short(base),
-                             "liq": liq, "mcap": p.get("marketCap") or p.get("fdv")}
+                             "liq": liq, "mcap": p.get("marketCap") or p.get("fdv"), "pair": p}
         return out
 
     def sol_usd(self) -> float | None:
@@ -363,6 +367,11 @@ class PumpTrader:
                 except Exception as e:
                     log.exception("pump handle failed")
                     self._warn("handle", f"⚠️ pump.fun: {type(e).__name__}: {str(e)[:150]}", 600)
+            try:
+                self.auto_scan()
+            except Exception as e:
+                log.exception("pump auto scan failed")
+                self._warn("auto", f"⚠️ pump.fun (اختيار تلقائي): {type(e).__name__}: {str(e)[:150]}", 1800)
             self.manage()
 
     def poll(self, leaders: list[str]) -> list[dict]:
@@ -423,20 +432,22 @@ class PumpTrader:
 
     def skip_reason(self, ev: dict) -> str | None:
         cfg, mint, now = self.cfg, ev["mint"], time.time()
+        auto = ev.get("leader") == "auto"                 # the bot's own pick, not a copied buy
         pos = self.positions()
-        if ev.get("time") and now - ev["time"] > cfg["max_signal_age_sec"]:
+        if not auto and ev.get("time") and now - ev["time"] > cfg["max_signal_age_sec"]:
             return "قديمة"
         if cfg.get("pump_only", True) and not mint.endswith("pump"):
             return "مش عملة pump.fun"
-        if ev["sol"] < cfg["min_leader_buy_sol"]:
+        if not auto and ev["sol"] < cfg["min_leader_buy_sol"]:
             return f"شراء صغير ({ev['sol']:.2f} SOL)"
         if mint in pos:
-            if ev["leader"] not in pos[mint].setdefault("leaders", []):
+            if not auto and ev["leader"] not in pos[mint].setdefault("leaders", []):
                 pos[mint]["leaders"].append(ev["leader"])
                 self._save_positions(self.mode)
             return "معايا بالفعل"
-        buys = self._buys.setdefault(mint, {})
-        buys[ev["leader"]] = now
+        if not auto:
+            buys = self._buys.setdefault(mint, {})
+            buys[ev["leader"]] = now
         for m in list(self._buys):
             self._buys[m] = {k: t for k, t in self._buys[m].items() if now - t < 900}
             if not self._buys[m]:
@@ -456,7 +467,7 @@ class PumpTrader:
         if self.day_pnl() <= -cfg["daily_loss_trades"] * cfg["buy_sol"]:
             return "وقف الخسارة اليومي"
         n = cfg.get("min_wallets_agree", 1)
-        if len(self._buys.get(mint, {})) < n:
+        if not auto and len(self._buys.get(mint, {})) < n:
             return f"مستني {n} محافظ يشتروها"
         if self.mode == "live":
             if not self.e.live_allowed():
@@ -473,6 +484,95 @@ class PumpTrader:
                                      f"(محتاج {need:.3f} SOL). ابعت SOL أو قلّل مبلغ الصفقة من ⚙️.", 3600)
                 return "الرصيد مش كفاية"
         return None
+
+    # ---------------- the bot's own picks (DexScreener momentum) ----------------
+    def _dex_list(self, url: str) -> list[str]:
+        try:
+            r = self.http.get(url, timeout=15)
+            data = r.json() if r.status_code == 200 else []
+        except Exception as e:
+            log.info("dexscreener list: %s", type(e).__name__)
+            return []
+        if isinstance(data, dict):
+            data = [data]
+        return [d["tokenAddress"] for d in data if isinstance(d, dict) and d.get("chainId") == "solana"
+                and str(d.get("tokenAddress", "")).endswith("pump")]
+
+    @staticmethod
+    def _metrics(p: dict) -> dict:
+        tx, ch, vol = p.get("txns") or {}, p.get("priceChange") or {}, p.get("volume") or {}
+        m5, h1 = tx.get("m5") or {}, tx.get("h1") or {}
+        return {"age_min": (time.time() * 1000 - (p.get("pairCreatedAt") or time.time() * 1000)) / 60000,
+                "liq": float((p.get("liquidity") or {}).get("usd") or 0),
+                "mcap": float(p.get("marketCap") or p.get("fdv") or 0),
+                "vol_h1": float(vol.get("h1") or 0), "ch_m5": float(ch.get("m5") or 0),
+                "ch_h1": float(ch.get("h1") or 0), "b5": int(m5.get("buys") or 0), "s5": int(m5.get("sells") or 0),
+                "b1": int(h1.get("buys") or 0)}
+
+    def _auto_reject(self, k: dict) -> str | None:
+        a = self.cfg["auto"]
+        if k["age_min"] < a["min_age_min"]:
+            return "جديدة أوي"
+        if k["age_min"] > a["max_age_hours"] * 60:
+            return "قديمة"
+        if k["liq"] < a["min_liquidity_usd"]:
+            return "سيولة قليلة"
+        if not a["min_mcap_usd"] <= k["mcap"] <= a["max_mcap_usd"]:
+            return "القيمة السوقية برّة المدى"
+        if k["vol_h1"] < a["min_volume_h1_usd"]:
+            return "تداول قليل"
+        if k["ch_m5"] <= 0:
+            return "بتنزل دلوقتي"
+        if not a["min_change_h1_pct"] <= k["ch_h1"] <= a["max_change_h1_pct"]:
+            return "طالعة كتير أوي" if k["ch_h1"] > a["max_change_h1_pct"] else "مفيش صعود كفاية"
+        if k["b1"] < a["min_buys_h1"]:
+            return "مشترين قليلين"
+        if k["b5"] < a["min_buy_sell_ratio_m5"] * max(1, k["s5"]):
+            return "البيع قريب من الشرا"
+        return None
+
+    def auto_scan(self, force: bool = False):
+        """Look at pump.fun tokens on DexScreener and buy the strongest one that passes every filter."""
+        a = self.cfg.get("auto") or {}
+        if not a.get("enabled") or not self.cfg.get("enabled", True):
+            return
+        if not force and time.time() - self._auto_at < a["scan_sec"]:
+            return
+        self._auto_at = time.time()
+        mints = []
+        for url in (DEX_PROFILES, DEX_BOOSTS_LATEST, DEX_BOOSTS):
+            for m in self._dex_list(url):
+                if m not in mints:
+                    mints.append(m)
+        info = self.token_info(mints[:60])
+        scan = []
+        for m, t in info.items():
+            k = self._metrics(t["pair"])
+            t["k"] = k
+            scan.append((m, t, self._auto_reject(k)))
+        ok = sorted([x for x in scan if x[2] is None],
+                    key=lambda x: -x[1]["k"]["vol_h1"] * x[1]["k"]["b5"] / max(1, x[1]["k"]["s5"]))
+        log.info("pump auto scan: %d tokens listed, %d with prices, %d pass", len(mints), len(info), len(ok))
+        cool = storage.get("pump:cool", {}) or {}
+        held = set(self.positions())
+        decided = []
+        for m, t, _ in ok:
+            if m in held or time.time() - cool.get(m, 0) < self.cfg["cooldown_min"] * 60:
+                decided.append((m, t, "معايا أو اتداولت قريب"))
+                continue
+            k = t["k"]
+            why = (f"+{k['ch_h1']:.0f}% في ساعة، الشراء {k['b5'] / max(1, k['s5']):.1f}x البيع آخر 5 دقايق، "
+                   f"تداول ${k['vol_h1']:,.0f} في الساعة، قيمة سوقية ${k['mcap']:,.0f}")
+            ev = {"type": "buy", "mint": m, "sol": 0.0, "tokens": 0.0, "leader": "auto", "time": time.time(),
+                  "price_sol": t["price_sol"], "why": why, "symbol": t["symbol"]}
+            reason = self.skip_reason(ev)
+            self.recent.appendleft((time.time(), ev, reason or "🤖 اشتريت"))
+            decided.append((m, t, reason or "🤖 اشتريت"))
+            if not reason:
+                self.buy(ev)
+            break                                          # at most one buy per scan
+        done = {m for m, _, _ in decided}
+        self.auto_last = (time.time(), decided + [x for x in scan if x[0] not in done])
 
     # ---------------- trading ----------------
     def _portal(self, action: str, mint: str, amount, in_sol: bool, slippage: float) -> bytes:
@@ -570,7 +670,7 @@ class PumpTrader:
 
     def buy(self, ev: dict):
         cfg, mint, mode = self.cfg, ev["mint"], self.mode
-        symbol = short(mint)
+        symbol = ev.get("symbol") or short(mint)
         if mode == "live":
             try:
                 res = self._live_buy(mint, cfg["buy_sol"])
@@ -580,13 +680,15 @@ class PumpTrader:
                 return self._warn("buy:" + str(e)[:40], f"❌ pump.fun: مقدرتش أشتري {symbol}: {e}", 300)
             cost, tokens, sig = res["cost"], res["tokens"], res["sig"]
         else:
-            fill = ev["sol"] / ev["tokens"] * (1 + cfg["paper_cost_pct"] / 100)
+            ref = ev.get("price_sol") or ev["sol"] / ev["tokens"]
+            fill = ref * (1 + cfg["paper_cost_pct"] / 100)
             bal = self.paper_balance()
             if bal < cfg["buy_sol"]:
                 return self._warn("paper_bal", "🧪 pump.fun: الرصيد الورقي خلص.", 3600)
             cost, tokens, sig = cfg["buy_sol"], cfg["buy_sol"] / fill, None
             self._set_paper(bal - cost)
-        symbol = (self.token_info([mint]).get(mint) or {}).get("symbol") or symbol
+        if not ev.get("symbol"):
+            symbol = (self.token_info([mint]).get(mint) or {}).get("symbol") or symbol
         pos = {"mint": mint, "symbol": symbol, "cost": cost, "tokens": tokens, "entry": cost / tokens,
                "opened": time.time(), "leaders": [ev["leader"]], "leader_sol": ev["sol"], "sig": sig}
         self.positions(mode)[mint] = pos
@@ -595,13 +697,21 @@ class PumpTrader:
         cool = {k: t for k, t in cool.items() if time.time() - t < 86400}
         cool[mint] = time.time()
         storage.put("pump:cool", cool)
+        log.info("pump %s buy %s (%s) cost %.5f SOL tokens %.0f via %s", mode, symbol, short(mint), cost, tokens,
+                 "auto" if ev["leader"] == "auto" else short(ev["leader"]))
         storage.log_trade(f"pump_{mode}", symbol, "buy", "OPEN",
                           {"mint": mint, "sol": cost, "leader": ev["leader"], "sig": sig, "source": "pump"})
         tag = "🧪 " if mode == "paper" else ""
-        self.e.notify(f"{tag}🐸 نسخت شراء {symbol}\n"
-                      f"دفعت {sol(cost)} SOL | المحفظة {short(ev['leader'])} اشترت بـ {ev['sol']:.2f} SOL\n"
-                      f"بيع عند +{cfg['take_profit_pct']}% أو -{cfg['stop_loss_pct']}% أو لما تبيع"
-                      + (f"\nsolscan.io/tx/{sig}" if sig else ""))
+        if ev["leader"] == "auto":
+            head = (f"{tag}🤖🐸 البوت اختار واشترى {symbol}\n"
+                    f"دفعت {sol(cost)} SOL | السبب: {ev.get('why', '')}\n"
+                    f"بيع عند +{cfg['take_profit_pct']}% أو -{cfg['stop_loss_pct']}% أو بعد "
+                    f"{cfg['max_hold_min'] // 60} ساعات")
+        else:
+            head = (f"{tag}🐸 نسخت شراء {symbol}\n"
+                    f"دفعت {sol(cost)} SOL | المحفظة {short(ev['leader'])} اشترت بـ {ev['sol']:.2f} SOL\n"
+                    f"بيع عند +{cfg['take_profit_pct']}% أو -{cfg['stop_loss_pct']}% أو لما تبيع")
+        self.e.notify(head + (f"\nsolscan.io/tx/{sig}" if sig else ""))
 
     def sell(self, mint: str, reason: str, mode: str | None = None, leader_ev: dict | None = None) -> str:
         mode = mode or self.mode
@@ -638,8 +748,12 @@ class PumpTrader:
             pct = pnl / pos["cost"] * 100 if pos["cost"] else 0
             self.positions(mode).pop(mint, None)
             self._save_positions(mode)
+            cool = storage.get("pump:cool", {}) or {}
+            cool[mint] = time.time()
+            storage.put("pump:cool", cool)
             self._add_day_pnl(mode, pnl)
             reached = self._goal_update(mode, pnl)
+            log.info("pump %s sell %s (%s) %s pnl %+.5f SOL", mode, pos["symbol"], short(mint), reason, pnl)
             storage.log_trade(f"pump_{mode}", pos["symbol"], "sell", reason,
                               {"mint": mint, "sol": proceeds, "pnl_sol": pnl, "pct": pct, "sig": sig,
                                "source": "pump"})

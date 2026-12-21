@@ -44,7 +44,7 @@ SETTING_TYPES = {
     "strategy.range_playbook": bool, "strategy.elder_veto": bool,
     "pump.enabled": bool, "pump.buy_sol": float, "pump.take_profit_pct": int, "pump.stop_loss_pct": int,
     "pump.max_positions": int, "pump.min_leader_buy_sol": float, "pump.min_wallets_agree": int,
-    "pump.sell_with_leader": bool,
+    "pump.sell_with_leader": bool, "pump.auto.enabled": bool,
 }
 EVENT_LABEL = {"OPEN": "🟢 فتح", "TP": "🎯 هدف", "SL": "🛑 وقف", "CLOSED": "🔔 اتقفلت",
                "MANUAL": "✋ قفل يدوي", "LEADERS_EXIT": "🐋 قفل مع المحافظ", "BACKUP_SL": "⚠️ حماية",
@@ -340,7 +340,7 @@ class UI(PumpUI):
         value = (not bool(self._get(path))) if raw == "t" else typ(raw)
         self.e.set(path, value)
         if path.startswith("pump."):
-            return (self.pump_home if path == "pump.enabled" else self.pump_settings)(mid)
+            return (self.pump_home if path in ("pump.enabled", "pump.auto.enabled") else self.pump_settings)(mid)
         (self.copy_view if path.startswith("copy.") else self.settings_view)(mid)
 
     def change_mode(self, mode: str, mid, confirmed=False):

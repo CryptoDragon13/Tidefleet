@@ -23,6 +23,18 @@ def parse_usd(text: str) -> float | None:
     return v if 1 <= v <= 1_000_000 else None
 
 
+def who(leader: str) -> str:
+    return "🤖 اختيار البوت" if leader == "auto" else f"المحفظة {short(leader)}"
+
+
+def recent_line(t, ts, ev, what) -> str:
+    if ev.get("leader") == "auto":
+        return f"{t(ts)} 🤖 البوت لقى {html.escape(str(ev.get('symbol') or short(ev['mint'])))} ← {html.escape(what)}"
+    kind = "اشترت" if ev["type"] == "buy" else "باعت"
+    return (f"{t(ts)} {short(ev['leader'])} {kind} {short(ev['mint'])} بـ {ev['sol']:.2f} SOL ← "
+            f"{html.escape(what)}")
+
+
 def _ago(ts) -> str:
     m = int((time.time() - ts) / 60)
     return "دلوقتي" if m < 1 else (f"من {m} دقيقة" if m < 120 else f"من {m // 60} ساعة")
@@ -77,8 +89,11 @@ class PumpUI:
                 lines.append(f"🎯 الهدف: ${gs['usd']:,.0f} | وصلت: {gs['pnl_usd']:+,.2f}$ ({gs['pct']:.0f}%)")
             else:
                 lines.append(f"🎯 الهدف: ${gs['usd']:,.0f} | وصلت: {gs['pnl_sol']:+.4f} SOL")
-        if not pf.leaders():
-            lines.append("\nℹ️ ضيف محافظ من 👛 المحافظ عشان البوت يبدأ ينسخ.")
+        auto_on = (c.get("auto") or {}).get("enabled", False)
+        lines.append(f"🤖 البوت بيختار عملات بنفسه: {'✅ شغال' if auto_on else '⬜ متوقف'}"
+                     + (f" | آخر فحص: {self.t(pf.auto_last[0])}" if auto_on else ""))
+        if not pf.leaders() and not auto_on:
+            lines.append("\nℹ️ ضيف محافظ من 👛 المحافظ أو شغّل 🤖 الاختيار التلقائي عشان البوت يبدأ.")
         if mode == "live" and addr:
             try:
                 bal = pf.wallet_balance()
@@ -97,7 +112,9 @@ class PumpUI:
         rows += [[("📈 الصفقات", "f:p"), ("👛 المحافظ", "f:w")],
                  [("⚙️ الإعدادات", "f:s"), ("🔄 تحديث", "f:home")],
                  [("🎯 هدف الربح", "f:g"), ("💸 سحب", "f:wd")],
-                 [("🧾 السجل", "f:h")],
+                 [("🔎 آخر فحص", "f:a"), ("🧾 السجل", "f:h")],
+                 [(("✅" if (c.get("auto") or {}).get("enabled", False) else "⬜") + " 🤖 يختار عملات بنفسه",
+                   "s:pump.auto.enabled:t")],
                  [(("✓ " if mode == "paper" else "") + "🧪 ورقي", "f:m:paper"),
                   (("✓ " if mode == "live" else "") + "💰 حقيقي", "f:m:live")],
                  [("⏸ وقّف النسخ" if c.get("enabled", True) else "▶️ شغّل النسخ", "s:pump.enabled:t")],
@@ -142,7 +159,7 @@ class PumpUI:
                 now = f"{(px / p['entry'] - 1) * 100:+.0f}%" if px else "مفيش سعر لسه"
                 tag = "🧪" if mode == "paper" else "💰"
                 lines.append(f"\n{i + 1}. {tag} {html.escape(p['symbol'])} | دفعت {p['cost']:.4f} SOL | دلوقتي {now}\n"
-                             f"   المحفظة {short(p['leaders'][0])} | {_ago(p['opened'])}\n"
+                             f"   {who(p['leaders'][0])} | {_ago(p['opened'])}\n"
                              f"   <code>{mint}</code>")
                 if len(rows) < 8:
                     rows.append([(f"💰 بيع {i + 1}. {p['symbol'][:12]}", f"f:sl:{i}")])
@@ -190,9 +207,7 @@ class PumpUI:
         if pf.recent:
             lines.append("\nآخر حركات المحافظ:")
             for ts, ev, what in list(pf.recent)[:8]:
-                kind = "اشترت" if ev["type"] == "buy" else "باعت"
-                lines.append(f"{self.t(ts)} {short(ev['leader'])} {kind} {short(ev['mint'])} بـ {ev['sol']:.2f} SOL ← "
-                             f"{html.escape(what)}")
+                lines.append(recent_line(self.t, ts, ev, what))
         rows = [[(f"🗑 شيل {i + 1}. {short(a)}", f"f:wr:{i}")] for i, a in enumerate(manual[:6])]
         rows.append([("➕ ضيف محفظة", "f:wa")])
         if pf.st_key():
@@ -295,6 +310,30 @@ class PumpUI:
                                  keyboard([[("✅ أيوه، شغّل الحقيقي", "f:mok:live")], [("🔙 لأ، رجوع", "f:home")]]), mid)
         self.e.set("pump.mode", mode)
         self.pump_home(mid, header="✅ نسخ pump.fun بقى بفلوس حقيقية." if mode == "live" else "")
+
+    # ---------- the bot's own picks ----------
+    def pump_scan_view(self, mid=None):
+        pf, a = self.pump, self.pump.cfg.get("auto") or {}
+        when, rows_ = pf.auto_last
+        lines = ["🔎 آخر فحص للعملات (🤖 الاختيار التلقائي)",
+                 f"الحالة: {'✅ شغال' if a.get('enabled') else '⬜ متوقف'} | آخر فحص: {self.t(when)}",
+                 "البوت بيبص كل دقيقة على عملات pump.fun الجديدة على DexScreener، وبيشتري الأقوى لو عدّت كل الشروط:",
+                 f"• عمرها من {a.get('min_age_min')} دقيقة لـ {a.get('max_age_hours')} ساعة، "
+                 f"وسيولتها ${a.get('min_liquidity_usd', 0):,.0f} أو أكتر",
+                 f"• قيمتها السوقية بين ${a.get('min_mcap_usd', 0):,.0f} و ${a.get('max_mcap_usd', 0):,.0f}",
+                 f"• تداول ${a.get('min_volume_h1_usd', 0):,.0f} أو أكتر في الساعة، وطالعة بين "
+                 f"{a.get('min_change_h1_pct')}% و {a.get('max_change_h1_pct')}% في الساعة، وطالعة آخر 5 دقايق",
+                 f"• الشرا أكتر من البيع بـ {a.get('min_buy_sell_ratio_m5')}x آخر 5 دقايق",
+                 "⚠️ ده مش ضمان: عملات كتير بتعدّي الشروط دي وبعدين تقع.", ""]
+        if not rows_:
+            lines.append("لسه مفيش فحص.")
+        for m, t, why in rows_[:8]:
+            k = t.get("k") or {}
+            lines.append(f"• {html.escape(str(t.get('symbol')))}: {k.get('ch_h1', 0):+.0f}%/ساعة | "
+                         f"${k.get('vol_h1', 0):,.0f} تداول | ${k.get('mcap', 0):,.0f} ← "
+                         f"{html.escape(why or '✅ عدّت الشروط')}")
+        kb = keyboard([[("🔄 افحص دلوقتي", "f:an")], [("🐸 pump.fun", "f:home")]])
+        self.show("\n".join(lines), kb, mid, html_mode=True)
 
     # ---------- profit goal ----------
     def pump_goal_view(self, mid=None, header: str = ""):
@@ -405,6 +444,16 @@ class PumpUI:
             return self.pump_history(mid)
         if a in ("m", "mok") and len(p) == 3:
             return self.pump_mode(p[2], mid, confirmed=a == "mok")
+        if a == "a":
+            return self.pump_scan_view(mid)
+        if a == "an":
+            m = self.show("⏳ بفحص العملات…", None, mid)
+
+            def job():
+                with pf.lock:
+                    pf.auto_scan(force=True)
+                self.pump_scan_view(m)
+            return self.spawn(job)
         if a == "g":
             return self.pump_goal_view(mid)
         if a == "gs" and len(p) == 3:

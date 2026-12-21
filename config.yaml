@@ -156,7 +156,20 @@ pump:
   price_check_sec: 15
   paper_balance: 1.0
   paper_cost_pct: 2.0        # estimated fees + slippage per side in paper mode
-  discovery:                 # auto-pick profitable wallets (needs a free Solana Tracker API key)
+  auto:                      # the bot picks pump.fun tokens itself (DexScreener momentum)
+    enabled: true
+    scan_sec: 60
+    min_age_min: 15          # skip tokens younger than this
+    max_age_hours: 24
+    min_liquidity_usd: 8000
+    min_mcap_usd: 20000
+    max_mcap_usd: 2000000
+    min_volume_h1_usd: 15000
+    min_change_h1_pct: 5     # rising over the last hour...
+    max_change_h1_pct: 200   # ...but not already up 3x
+    min_buys_h1: 40
+    min_buy_sell_ratio_m5: 1.3
+  discovery:                 # auto-pick profitable wallets (needs a Solana Tracker API key)
     enabled: true
     days: 7
     min_trades: 20

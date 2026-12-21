@@ -67,6 +67,9 @@ class PumpTrader:
         self._px = {}                             # mint -> last price in SOL
         self._px_at = 0.0
         self._disc = None
+        self._paper = None                        # in-memory copies (this process is the only writer)
+        self._day = {}
+        self._bal = (0.0, None)
 
     # ---------------- settings ----------------
     @property
@@ -129,14 +132,24 @@ class PumpTrader:
             log.info("pump: bot wallet created (%s)", where)
             return addr, where
 
-    def wallet_balance(self) -> float | None:
+    def wallet_balance(self, max_age: float = 5) -> float | None:
         addr = self.address()
         if not addr:
             return None
-        return self.rpc.balance(addr) / L
+        at, val = self._bal
+        if val is None or time.time() - at > max_age:
+            val = self.rpc.balance(addr) / L
+            self._bal = (time.time(), val)
+        return val
 
     def paper_balance(self) -> float:
-        return float(storage.get("pump:paper_balance", self.cfg.get("paper_balance", 1.0)))
+        if self._paper is None:
+            self._paper = float(storage.get("pump:paper_balance", self.cfg.get("paper_balance", 1.0)))
+        return self._paper
+
+    def _set_paper(self, value: float):
+        self._paper = value
+        storage.put("pump:paper_balance", value)
 
     # ---------------- state ----------------
     def positions(self, mode: str | None = None) -> dict:
@@ -154,12 +167,16 @@ class PumpTrader:
         return self._seen
 
     def day_pnl(self, mode: str | None = None) -> float:
-        d = storage.get(f"pump:day:{mode or self.mode}") or {}
+        mode = mode or self.mode
+        if mode not in self._day:
+            self._day[mode] = storage.get(f"pump:day:{mode}") or {}
+        d = self._day[mode]
         return float(d.get("pnl", 0)) if d.get("date") == datetime.now(timezone.utc).strftime("%Y-%m-%d") else 0.0
 
     def _add_day_pnl(self, mode: str, pnl: float):
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        storage.put(f"pump:day:{mode}", {"date": today, "pnl": self.day_pnl(mode) + pnl})
+        self._day[mode] = {"date": today, "pnl": self.day_pnl(mode) + pnl}
+        storage.put(f"pump:day:{mode}", self._day[mode])
 
     def leaders(self) -> list[str]:
         out, me = [], self._addr
@@ -409,6 +426,7 @@ class PumpTrader:
         if spend > max_spend:
             raise TradeError(f"العملية كانت هتصرف {spend / L:.4f} SOL (الحد {max_spend / L:.4f})، رفضتها للأمان")
         sig = self.rpc.send(tx)
+        self._bal = (0.0, None)
         ok, err = self.rpc.confirm(sig, 60)
         return sig, ok, err
 
@@ -494,7 +512,7 @@ class PumpTrader:
             if bal < cfg["buy_sol"]:
                 return self._warn("paper_bal", "🧪 pump.fun: الرصيد الورقي خلص.", 3600)
             cost, tokens, sig = cfg["buy_sol"], cfg["buy_sol"] / fill, None
-            storage.put("pump:paper_balance", bal - cost)
+            self._set_paper(bal - cost)
         symbol = (self.token_info([mint]).get(mint) or {}).get("symbol") or symbol
         pos = {"mint": mint, "symbol": symbol, "cost": cost, "tokens": tokens, "entry": cost / tokens,
                "opened": time.time(), "leaders": [ev["leader"]], "leader_sol": ev["sol"], "sig": sig}
@@ -542,7 +560,7 @@ class PumpTrader:
                     if not price:
                         return "❌ مش لاقي سعر للتوكن دلوقتي، جرّب كمان شوية."
                 proceeds = pos["tokens"] * price * (1 - cfg["paper_cost_pct"] / 100)
-                storage.put("pump:paper_balance", self.paper_balance() + proceeds)
+                self._set_paper(self.paper_balance() + proceeds)
             pnl = proceeds - pos["cost"]
             pct = pnl / pos["cost"] * 100 if pos["cost"] else 0
             self.positions(mode).pop(mint, None)
@@ -627,6 +645,7 @@ class PumpTrader:
             ok, err = self.rpc.confirm(sig, 60)
             if not ok:
                 raise TradeError(f"التحويل ما اتأكدش ({str(err)[:80]}): {sig}")
+            self._bal = (0.0, None)
             log.info("pump: withdrew %.4f SOL", amount / L)
             return sig, amount / L
 

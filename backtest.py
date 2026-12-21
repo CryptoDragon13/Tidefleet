@@ -6,6 +6,8 @@
 
 Rules: signal on a closed candle, enter at NEXT candle's open, fees + slippage
 on both sides, if SL and TP are both touched in one candle we assume SL (conservative).
+BTC trend and relative strength are included. Open interest, funding and the
+smart-money factor have no long history, so they are left out here (live only).
 """
 import argparse
 import glob
@@ -15,7 +17,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from strategy import score_frame
+from strategy import align_closed, score_frame, trend_flags
 
 TF_MIN = {"15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 1440}
 
@@ -56,9 +58,21 @@ def synthetic(n_hours=6000, seed=0):
     return ltf, htf
 
 
-def run_symbol(ltf, htf, cfg, htf_min):
+def btc_ctx(ltf, btc_ltf, btc_htf, htf_min, is_btc=False):
+    if btc_ltf is None or btc_htf is None:
+        return None
+    up, down = trend_flags(btc_htf)
+    m = align_closed(ltf.index, btc_htf, htf_min, {"up": up, "down": down})
+    ctx = {"btc_up": m["up"].eq(True).astype(float), "btc_down": m["down"].eq(True).astype(float)}
+    if not is_btc:
+        bclose = btc_ltf["close"].reindex(ltf.index).ffill()
+        ctx["rs"] = (ltf["close"].pct_change(24) - bclose.pct_change(24)).fillna(0)
+    return ctx
+
+
+def run_symbol(ltf, htf, cfg, htf_min, ctx=None):
     s, r, b = cfg["strategy"], cfg["risk"], cfg["backtest"]
-    df = score_frame(ltf, htf, cfg, htf_min, None)
+    df = score_frame(ltf, htf, cfg, htf_min, ctx)
     cost = b["fee_pct"] + b["slippage_pct"]
     trades, pos = [], None
     o, h, l = df["open"].values, df["high"].values, df["low"].values
@@ -127,19 +141,25 @@ def main():
     htf_min = TF_MIN[htf]
     trades = []
     if a.synthetic:
+        b1, b4 = synthetic(seed=99)
         for seed in range(5):
             ltf, hdf = synthetic(seed=seed)
-            trades += run_symbol(ltf, hdf, cfg, htf_min)
+            trades += run_symbol(ltf, hdf, cfg, htf_min, btc_ctx(ltf, b1, b4, htf_min))
     elif a.csv_dir:
         for f in glob.glob(os.path.join(a.csv_dir, f"*_{tf}.csv")):
             base = f[: -len(f"_{tf}.csv")]
             rd = lambda p: pd.read_csv(p, parse_dates=["ts"], index_col="ts")
             trades += run_symbol(rd(f), rd(f"{base}_{htf}.csv"), cfg, htf_min)
     else:
+        print("fetching BTC/USDT:USDT (market context)")
+        b1 = fetch_history("BTC/USDT:USDT", tf, a.days, cfg)
+        b4 = fetch_history("BTC/USDT:USDT", htf, a.days + 40, cfg)
         for sym in a.symbols or ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"]:
             print("fetching", sym)
-            trades += run_symbol(fetch_history(sym, tf, a.days, cfg),
-                                 fetch_history(sym, htf, a.days + 40, cfg), cfg, htf_min)
+            l1 = b1 if sym.startswith("BTC/") else fetch_history(sym, tf, a.days, cfg)
+            l4 = b4 if sym.startswith("BTC/") else fetch_history(sym, htf, a.days + 40, cfg)
+            trades += run_symbol(l1, l4, cfg, htf_min,
+                                 btc_ctx(l1, b1, b4, htf_min, is_btc=sym.startswith("BTC/")))
     report(trades, cfg)
 
 

@@ -1,17 +1,26 @@
+# Defaults. Anything changed from the Telegram buttons is saved in Supabase
+# and overrides this file without a redeploy.
+
 # paper = simulated trades on real prices (start here)
-# testnet = real orders with fake money on the exchange testnet
-# live = REAL MONEY (also needs env BOT_LIVE_CONFIRM=I_UNDERSTAND_THE_RISK)
+# testnet = real orders with fake money on the exchange's demo account
+# live = REAL MONEY (also needs Railway variable BOT_LIVE_CONFIRM=I_UNDERSTAND_THE_RISK)
 mode: paper
+display_tz: Africa/Cairo
 
 exchange:
-  id: binance          # binance / bybit / okx / bitget ... (any ccxt exchange with futures)
+  id: binance          # binance / bybit / okx / bitget
   market_type: swap    # USDT perpetual futures
 
 universe:
   quote: USDT
   top_n_by_volume: 40          # scan the 40 most liquid perpetuals
   min_24h_volume_usd: 20000000
-  blacklist: [USDC, FDUSD, TUSD, BUSD, DAI]
+  crypto_only: true            # skip stock / commodity contracts (e.g. SOXL, TSLA, gold)
+  blacklist: [USDC, FDUSD, TUSD, BUSD, DAI, USDE, USD1, PYUSD, RLUSD]
+  exclude_bases: []
+
+analysis:
+  enabled: true        # open trades from the analysis engine
 
 strategy:
   timeframe: 1h        # signal timeframe
@@ -22,18 +31,28 @@ strategy:
   min_adx: 20
   rsi_long: [50, 70]
   rsi_short: [30, 50]
-  funding_extreme: 0.0005     # 0.05% per 8h
+  oi_hours: 8                  # open interest change window
+  oi_min_change: 0.02          # +2% OI with the move = confirmation
+  smart_min_wallets: 2         # top wallets needed for the smart-money factor
+  max_extension_atr: 2.5       # don't chase: price > 2.5 ATR from EMA20
+  extension_penalty: 15
+  funding_extreme: 0.0005      # 0.05% per 8h
   funding_penalty: 15
+  smart_opposite_penalty: 10
   max_new_trades_per_scan: 2
   weights:
-    trend: 25
-    ema_stack: 15
-    momentum: 15
-    rsi: 10
+    trend: 18
+    ema_stack: 10
+    momentum: 10
+    rsi: 7
     adx: 10
-    volume: 10
-    breakout: 10
-    squeeze: 5
+    volume: 7
+    breakout: 8
+    squeeze: 4
+    btc_regime: 8
+    rel_strength: 6
+    open_interest: 6
+    smart_money: 10
 
 risk:
   risk_per_trade_pct: 0.01     # lose max 1% of account if SL hits
@@ -44,11 +63,30 @@ risk:
   max_position_pct: 0.20       # max 20% of account as margin per trade
   margin_mode: isolated
   max_open_positions: 3
+  max_same_side: 2             # alts move together: max 2 longs or 2 shorts
   max_daily_loss_pct: 0.04     # pause trading for the day after -4%
   symbol_cooldown_min: 240
+  backup_stop_slippage: 0.003  # close by software if price passes SL by 0.3%
+
+copy:                          # follow the most profitable Hyperliquid wallets
+  enabled: true
+  track_wallets: true          # also feeds the smart-money factor of the analysis
+  top_wallets: 25
+  rank_by: pnl_month           # or roi_month
+  min_account_value: 100000
+  min_roi_month: 0.05
+  max_month_turnover: 300      # month volume / account; higher = market maker / HFT
+  refresh_hours: 12
+  poll_sec: 45
+  min_position_pct: 0.05       # ignore positions smaller than 5% of their account
+  min_wallets_agree: 2         # how many top wallets must open the same trade
+  require_ta_confirmation: true
+  min_ta_score: 40             # analysis score for that side must be >= this
+  close_with_leaders: true     # close when all copied wallets have closed
+  manual_wallets: []
 
 execution:
-  auto_trade: true      # false = only send Telegram alerts
+  auto_trade: true      # false = alerts only, no orders
   scan_interval_sec: 900
 
 paper:

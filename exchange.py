@@ -1,13 +1,10 @@
-"""Exchange access through ccxt, plus a paper-trading broker.
+"""Exchange access through ccxt.
 
-Modes (config: mode):
-  paper   - real market data, simulated orders. No API keys needed. DEFAULT.
-  testnet - real orders on the exchange's testnet (fake money). Needs testnet keys.
-  live    - real money. Needs keys AND env var BOT_LIVE_CONFIRM=I_UNDERSTAND_THE_RISK.
-API keys are read ONLY from environment variables, never from the config file.
+Market       public market data (prices, candles, funding, open interest)
+PaperBroker  simulated account on real prices, state in Supabase
+LiveBroker   real orders on the testnet/demo or the live account
 """
 import logging
-import os
 import time
 
 import pandas as pd
@@ -21,54 +18,86 @@ try:
 except ImportError:  # pragma: no cover
     ccxt = None
 
+SUPPORTED = {"binance": "Binance", "bybit": "Bybit", "okx": "OKX", "bitget": "Bitget"}
+NEEDS_PASSWORD = {"okx", "bitget"}
+TRADFI_TYPES = {"EQUITY", "COMMODITY", "INDEX", "PREMARKET", "FX", "FOREX", "ETF", "BOND", "STOCK"}
+ENV_LABEL = {"paper": "ورقي", "testnet": "تجريبي", "live": "حقيقي"}
 
-class Exchange:
-    def __init__(self, cfg: dict):
-        if ccxt is None:
-            raise SystemExit("ccxt is not installed: pip install -r requirements.txt")
-        self.cfg = cfg
-        self.mode = cfg["mode"]
-        ex_id = cfg["exchange"]["id"]
-        opts = {"enableRateLimit": True,
-                "options": {"defaultType": cfg["exchange"].get("market_type", "swap")}}
-        if self.mode in ("testnet", "live"):
-            opts["apiKey"] = os.getenv("EXCHANGE_API_KEY")
-            opts["secret"] = os.getenv("EXCHANGE_API_SECRET")
-            if os.getenv("EXCHANGE_API_PASSWORD"):
-                opts["password"] = os.getenv("EXCHANGE_API_PASSWORD")
-            if not (opts["apiKey"] and opts["secret"]):
-                raise SystemExit("Set EXCHANGE_API_KEY and EXCHANGE_API_SECRET env vars.")
-        if self.mode == "live" and os.getenv("BOT_LIVE_CONFIRM") != "I_UNDERSTAND_THE_RISK":
-            raise SystemExit("Live mode blocked. Set BOT_LIVE_CONFIRM=I_UNDERSTAND_THE_RISK to enable.")
-        self.ex = getattr(ccxt, ex_id)(opts)
-        if self.mode == "testnet":
-            self.ex.set_sandbox_mode(True)
+
+def make_ccxt(exchange_id: str, creds: dict | None = None, env: str = "live"):
+    if ccxt is None:
+        raise RuntimeError("ccxt is not installed")
+    opts = {"enableRateLimit": True, "options": {"defaultType": "swap"}}
+    if creds:
+        opts["apiKey"] = creds["key"]
+        opts["secret"] = creds["secret"]
+        if creds.get("password"):
+            opts["password"] = creds["password"]
+    ex = getattr(ccxt, exchange_id)(opts)
+    if env == "testnet":
+        # Binance & Bybit moved their futures testnets to "Demo Trading"
+        if exchange_id in ("binance", "bybit") and hasattr(ex, "enable_demo_trading"):
+            ex.enable_demo_trading(True)
+        else:
+            ex.set_sandbox_mode(True)
+    return ex
+
+
+def is_tradfi(market: dict) -> bool:
+    """Stock / commodity / index contracts (e.g. Binance TRADIFI_PERPETUAL like SOXL)."""
+    info = market.get("info") or {}
+    ct = str(info.get("contractType", "")).upper()
+    ut = str(info.get("underlyingType", "")).upper()
+    return "TRADIFI" in ct or ut in TRADFI_TYPES
+
+
+class Market:
+    def __init__(self, exchange_id: str):
+        self.id = exchange_id
+        self.ex = make_ccxt(exchange_id)
         self.ex.load_markets()
+        self._uni_log = None
 
-    # ---------- market data ----------
-    def universe(self) -> list[str]:
-        u = self.cfg["universe"]
+    def base(self, symbol: str) -> str:
+        return symbol.split("/")[0]
+
+    def symbol_for_base(self, base: str, quote: str = "USDT") -> str | None:
+        sym = f"{base}/{quote}:{quote}"
+        m = self.ex.markets.get(sym)
+        return sym if m and m.get("active", True) is not False else None
+
+    def universe(self, cfg: dict) -> list[str]:
+        u = cfg["universe"]
         quote = u["quote"]
-        syms = [m["symbol"] for m in self.ex.markets.values()
-                if m.get("swap") and m.get("linear") and m.get("quote") == quote
-                and m.get("active", True)]
-        syms = [s for s in syms if s.split("/")[0] not in set(u["blacklist"])]
+        black = set(u["blacklist"]) | set(u.get("exclude_bases") or [])
+        syms, tradfi = [], []
+        for m in self.ex.markets.values():
+            if not (m.get("swap") and m.get("linear") and m.get("quote") == quote):
+                continue
+            if m.get("active") is False or m.get("base") in black:
+                continue
+            if u.get("crypto_only", True) and is_tradfi(m):
+                tradfi.append(m["base"])
+                continue
+            syms.append(m["symbol"])
         tickers = self.ex.fetch_tickers(syms)
-        ranked = sorted(syms, key=lambda s: (tickers.get(s) or {}).get("quoteVolume") or 0,
-                        reverse=True)
-        ranked = [s for s in ranked
-                  if ((tickers.get(s) or {}).get("quoteVolume") or 0) >= u["min_24h_volume_usd"]]
-        return ranked[: u["top_n_by_volume"]]
+        vol = lambda s: (tickers.get(s) or {}).get("quoteVolume") or 0
+        ranked = [s for s in sorted(syms, key=vol, reverse=True) if vol(s) >= u["min_24h_volume_usd"]]
+        out = ranked[: u["top_n_by_volume"]]
+        sig = (len(out), len(tradfi))
+        if sig != self._uni_log:
+            log.info("universe: %d coins (excluded %d stock/commodity contracts)", *sig)
+            self._uni_log = sig
+        return out
 
     def ohlcv(self, symbol: str, tf: str, limit: int = 500) -> pd.DataFrame:
         rows = self.ex.fetch_ohlcv(symbol, tf, limit=limit)
         df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
         df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
         df = df.set_index("ts")
-        # drop the still-forming candle
         tf_ms = self.ex.parse_timeframe(tf) * 1000
         if len(df) and (df.index[-1].value // 10**6) + tf_ms > self.ex.milliseconds():
-            df = df.iloc[:-1]
+            df = df.iloc[:-1]                      # drop the still-forming candle
         return df
 
     def funding_rate(self, symbol: str) -> float | None:
@@ -77,104 +106,256 @@ class Exchange:
         except Exception:
             return None
 
-    def last_price(self, symbol: str) -> float:
-        return float(self.ex.fetch_ticker(symbol)["last"])
+    def oi_change(self, symbol: str, hours: int = 8) -> float | None:
+        try:
+            rows = self.ex.fetch_open_interest_history(symbol, "1h", limit=hours + 1)
+            vals = [float(r.get("openInterestValue") or r.get("openInterestAmount") or 0) for r in rows]
+            vals = [v for v in vals if v > 0]
+            return vals[-1] / vals[0] - 1 if len(vals) >= 2 else None
+        except Exception:
+            return None
 
-    # ---------- account / orders (testnet & live) ----------
+    def last_prices(self, symbols: list[str]) -> dict:
+        if not symbols:
+            return {}
+        try:
+            t = self.ex.fetch_tickers(symbols)
+            return {s: float(v["last"]) for s, v in t.items() if v.get("last")}
+        except Exception:
+            out = {}
+            for s in symbols:
+                try:
+                    out[s] = float(self.ex.fetch_ticker(s)["last"])
+                except Exception:
+                    pass
+            return out
+
+
+class PaperBroker:
+    """Simulated account using real prices."""
+    KEY = "paper_account"
+    env = "paper"
+
+    def __init__(self, engine, market: Market):
+        self.e, self.m = engine, market
+        self.fee = engine.cfg["backtest"]["fee_pct"]
+        self.st = storage.get(self.KEY) or {
+            "cash": engine.cfg["paper"]["starting_balance"], "positions": {}}
+
+    def _save(self):
+        storage.put(self.KEY, self.st)
+
+    def _prices(self) -> dict:
+        return self.m.last_prices(list(self.st["positions"]))
+
+    def equity(self) -> float:
+        prices = self._prices()
+        eq = self.st["cash"]
+        for sym, p in self.st["positions"].items():
+            d = 1 if p["side"] == "long" else -1
+            eq += d * (prices.get(sym, p["entry"]) - p["entry"]) * p["qty"]
+        return eq
+
+    def positions(self) -> dict:
+        prices = self._prices()
+        out = {}
+        for sym, p in self.st["positions"].items():
+            px = prices.get(sym, p["entry"])
+            d = 1 if p["side"] == "long" else -1
+            out[sym] = {**p, "price": px, "upnl": d * (px - p["entry"]) * p["qty"],
+                        "source": p.get("source", "analysis"), "managed": True}
+        return out
+
+    def open(self, sym, side, qty, lev, sl, tp, source="analysis", leaders=None) -> float:
+        px = self.m.last_prices([sym]).get(sym)
+        if not px:
+            raise RuntimeError("مش قادر أجيب السعر")
+        self.st["cash"] -= px * qty * self.fee
+        self.st["positions"][sym] = {"side": side, "qty": qty, "entry": px, "lev": lev,
+                                     "sl": sl, "tp": tp, "opened": time.time(),
+                                     "source": source, "leaders": leaders or []}
+        self._save()
+        return px
+
+    def close(self, sym, reason="MANUAL", price=None) -> float | None:
+        p = self.st["positions"].get(sym)
+        if not p:
+            return None
+        px = price or self.m.last_prices([sym]).get(sym) or p["entry"]
+        d = 1 if p["side"] == "long" else -1
+        pnl = d * (px - p["entry"]) * p["qty"] - px * p["qty"] * self.fee
+        self.st["cash"] += pnl
+        del self.st["positions"][sym]
+        self._save()
+        storage.log_trade("paper", sym, p["side"], reason,
+                          {"entry": p["entry"], "exit": px, "pnl": round(pnl, 4),
+                           "source": p.get("source", "analysis")})
+        return pnl
+
+    def sync(self) -> list[str]:
+        """Check stop loss / take profit on the latest prices."""
+        msgs = []
+        if not self.st["positions"]:
+            return msgs
+        prices = self._prices()
+        for sym, p in list(self.st["positions"].items()):
+            px = prices.get(sym)
+            if px is None:
+                continue
+            long = p["side"] == "long"
+            if (long and px <= p["sl"]) or (not long and px >= p["sl"]):
+                pnl = self.close(sym, "SL", price=px)        # filled at the worse real price
+                msgs.append(f"🛑 [ورقي] وقف خسارة {sym} | {pnl:+.2f} USDT")
+            elif (long and px >= p["tp"]) or (not long and px <= p["tp"]):
+                pnl = self.close(sym, "TP", price=p["tp"])
+                msgs.append(f"🎯 [ورقي] الهدف اتحقق {sym} | {pnl:+.2f} USDT")
+        return msgs
+
+
+class LiveBroker:
+    """Real orders (demo/testnet or live). Only manages trades the bot opened."""
+
+    def __init__(self, engine, market: Market, env: str, creds: dict):
+        self.e, self.m, self.env = engine, market, env
+        self.ex = make_ccxt(creds["exchange"], creds, env)
+        self.ex.load_markets()
+        self.key = f"live_meta:{env}"
+        self.meta = storage.get(self.key) or {}
+        try:
+            self.ex.set_position_mode(False)        # one-way mode
+        except Exception as e:
+            log.info("position mode: %s", type(e).__name__)
+
+    def _save(self):
+        storage.put(self.key, self.meta)
+
+    @property
+    def label(self):
+        return ENV_LABEL[self.env]
+
     def equity(self) -> float:
         bal = self.ex.fetch_balance()
-        q = self.cfg["universe"]["quote"]
-        return float(bal.get("total", {}).get(q) or 0)
+        return float((bal.get("total") or {}).get(self.e.cfg["universe"]["quote"]) or 0)
 
-    def open_positions(self) -> dict:
+    def _exchange_positions(self) -> dict:
         out = {}
         for p in self.ex.fetch_positions():
             if float(p.get("contracts") or 0) != 0:
                 out[p["symbol"]] = p
         return out
 
-    def open_trade(self, symbol: str, side: str, qty: float, lev: int, sl: float, tp: float):
-        mm = self.cfg["risk"].get("margin_mode", "isolated")
+    def positions(self) -> dict:
+        out = {}
+        for sym, p in self._exchange_positions().items():
+            cs = float(self.ex.market(sym).get("contractSize") or 1)
+            meta = self.meta.get(sym, {})
+            out[sym] = {"side": p.get("side") or meta.get("side"),
+                        "qty": float(p["contracts"]) * cs,
+                        "entry": float(p.get("entryPrice") or 0),
+                        "price": float(p.get("markPrice") or 0),
+                        "upnl": float(p.get("unrealizedPnl") or 0),
+                        "lev": p.get("leverage") or meta.get("lev"),
+                        "sl": meta.get("sl"), "tp": meta.get("tp"),
+                        "source": meta.get("source", "manual"),
+                        "leaders": meta.get("leaders", []),
+                        "managed": sym in self.meta}
+        return out
+
+    def _cancel_all(self, sym):
+        for params in ({}, {"trigger": True}, {"stop": True}):
+            try:
+                self.ex.cancel_all_orders(sym, params)
+            except Exception:
+                pass
+
+    def open(self, sym, side, qty, lev, sl, tp, source="analysis", leaders=None) -> float:
+        if sym not in self.ex.markets:
+            raise RuntimeError("العملة دي مش موجودة على حسابك في المنصة")
+        m = self.ex.market(sym)
+        cs = float(m.get("contractSize") or 1)
+        amount = float(self.ex.amount_to_precision(sym, qty / cs))
+        limits = m.get("limits") or {}
+        min_amt = (limits.get("amount") or {}).get("min")
+        if amount <= 0 or (min_amt and amount < min_amt):
+            raise RuntimeError("الكمية أصغر من الحد الأدنى للمنصة (زوّد الرصيد أو نسبة المخاطرة)")
+        px = self.m.last_prices([sym]).get(sym) or 0
+        min_cost = (limits.get("cost") or {}).get("min")
+        if min_cost and px and amount * cs * px < min_cost:
+            raise RuntimeError(f"قيمة الصفقة أقل من الحد الأدنى للمنصة ({min_cost} USDT)")
         try:
-            self.ex.set_margin_mode(mm, symbol)
-        except Exception as e:
-            log.debug("margin mode: %s", e)
+            self.ex.set_margin_mode(self.e.cfg["risk"].get("margin_mode", "isolated"), sym)
+        except Exception:
+            pass
         try:
-            self.ex.set_leverage(lev, symbol)
+            self.ex.set_leverage(lev, sym)
         except Exception as e:
-            log.warning("set_leverage failed for %s: %s", symbol, e)
-        qty = float(self.ex.amount_to_precision(symbol, qty))
-        sl = float(self.ex.price_to_precision(symbol, sl))
-        tp = float(self.ex.price_to_precision(symbol, tp))
-        order_side = "buy" if side == "long" else "sell"
-        close_side = "sell" if side == "long" else "buy"
-        params = {"stopLoss": {"triggerPrice": sl}, "takeProfit": {"triggerPrice": tp}}
-        try:  # unified SL/TP attached to entry (Binance/Bybit/OKX/Bitget in ccxt)
-            return self.ex.create_order(symbol, "market", order_side, qty, None, params)
+            log.warning("set_leverage %s: %s", sym, type(e).__name__)
+        sl_p = float(self.ex.price_to_precision(sym, sl))
+        tp_p = float(self.ex.price_to_precision(sym, tp))
+        side_o = "buy" if side == "long" else "sell"
+        close_o = "sell" if side == "long" else "buy"
+        order = self.ex.create_order(sym, "market", side_o, amount)
+        try:   # stop loss and take profit live ON the exchange
+            self.ex.create_order(sym, "market", close_o, amount, None,
+                                 {"stopLossPrice": sl_p, "reduceOnly": True})
+            self.ex.create_order(sym, "market", close_o, amount, None,
+                                 {"takeProfitPrice": tp_p, "reduceOnly": True})
         except Exception as e:
-            log.warning("attached SL/TP not supported (%s), placing separate orders", e)
-        order = self.ex.create_order(symbol, "market", order_side, qty)
-        try:
-            self.ex.create_order(symbol, "market", close_side, qty, None,
-                                 {"stopLossPrice": sl, "reduceOnly": True})
-            self.ex.create_order(symbol, "market", close_side, qty, None,
-                                 {"takeProfitPrice": tp, "reduceOnly": True})
-        except Exception as e:
-            log.error("SL/TP placement FAILED for %s, closing position: %s", symbol, e)
-            self.ex.create_order(symbol, "market", close_side, qty, None, {"reduceOnly": True})
-            raise
-        return order
-
-
-class PaperBroker:
-    """Simulated account using real prices. State kept in storage (Supabase on Railway)."""
-
-    KEY = "paper_account"
-
-    def __init__(self, cfg: dict, data: Exchange):
-        self.cfg, self.data = cfg, data
-        self.fee = cfg["backtest"]["fee_pct"]
-        self.st = storage.get(self.KEY) or {
-            "cash": cfg["paper"]["starting_balance"], "positions": {}}
-
-    def _save(self):
-        storage.put(self.KEY, self.st)
-
-    def equity(self) -> float:
-        eq = self.st["cash"]
-        for sym, p in self.st["positions"].items():
-            px = self.data.last_price(sym)
-            d = 1 if p["side"] == "long" else -1
-            eq += d * (px - p["entry"]) * p["qty"]
-        return eq
-
-    def open_positions(self) -> dict:
-        return self.st["positions"]
-
-    def open_trade(self, symbol, side, qty, lev, sl, tp):
-        px = self.data.last_price(symbol)
-        self.st["cash"] -= px * qty * self.fee
-        self.st["positions"][symbol] = {"side": side, "qty": qty, "entry": px, "lev": lev,
-                                        "sl": sl, "tp": tp, "opened": time.time()}
+            log.error("SL/TP failed for %s: %s", sym, type(e).__name__)
+            try:
+                self._cancel_all(sym)
+                self.ex.create_order(sym, "market", close_o, amount, None, {"reduceOnly": True})
+            except Exception as e2:
+                log.critical("could not close unprotected position %s: %s", sym, e2)
+                raise RuntimeError(f"⚠️ الصفقة اتفتحت ووقف الخسارة ماتحطش ومقدرتش أقفلها! "
+                                   f"اقفل {sym} بإيدك من المنصة فورًا") from e2
+            raise RuntimeError(f"قفلت الصفقة فورًا لأن وقف الخسارة ماتحطش ({type(e).__name__})")
+        fill = float(order.get("average") or order.get("price") or px)
+        self.meta[sym] = {"side": side, "entry": fill, "sl": sl, "tp": tp, "lev": lev,
+                          "qty": amount * cs, "source": source, "leaders": leaders or [],
+                          "opened": time.time()}
         self._save()
+        return fill
 
-    def check_exits(self) -> list[str]:
+    def close(self, sym, reason="MANUAL", price=None) -> float | None:
+        pos = self._exchange_positions().get(sym)
+        self._cancel_all(sym)
+        pnl = None
+        if pos:
+            side_o = "sell" if pos.get("side") == "long" else "buy"
+            pnl = float(pos.get("unrealizedPnl") or 0)
+            self.ex.create_order(sym, "market", side_o, float(pos["contracts"]), None,
+                                 {"reduceOnly": True})
+        meta = self.meta.pop(sym, None) or {}
+        self._save()
+        storage.log_trade(self.env, sym, meta.get("side") or (pos or {}).get("side", "?"), reason,
+                          {"pnl": round(pnl, 4) if pnl is not None else None,
+                           "source": meta.get("source", "manual")})
+        return pnl
+
+    def sync(self) -> list[str]:
+        """Detect trades closed on the exchange (SL/TP hit) and enforce a backup stop."""
         msgs = []
-        for sym, p in list(self.st["positions"].items()):
-            px = self.data.last_price(sym)
-            long = p["side"] == "long"
-            hit = None
-            if (long and px <= p["sl"]) or (not long and px >= p["sl"]):
-                hit, exit_px = "SL", p["sl"]
-            elif (long and px >= p["tp"]) or (not long and px <= p["tp"]):
-                hit, exit_px = "TP", p["tp"]
-            if hit:
-                d = 1 if long else -1
-                pnl = d * (exit_px - p["entry"]) * p["qty"] - exit_px * p["qty"] * self.fee
-                self.st["cash"] += pnl
-                del self.st["positions"][sym]
+        if not self.meta:
+            return msgs
+        live = self._exchange_positions()
+        prices = self.m.last_prices(list(self.meta))
+        slip = self.e.cfg["risk"].get("backup_stop_slippage", 0.003)
+        for sym, meta in list(self.meta.items()):
+            if sym not in live:
+                self._cancel_all(sym)        # remove the leftover SL or TP order
+                self.meta.pop(sym, None)
                 self._save()
-                storage.log_trade("paper", sym, p["side"], hit,
-                                  {"entry": p["entry"], "exit": exit_px, "pnl": round(pnl, 4)})
-                msgs.append(f"[PAPER] {hit} {sym} {p['side']} PnL {pnl:+.2f} USDT")
+                storage.log_trade(self.env, sym, meta["side"], "CLOSED",
+                                  {"source": meta.get("source")})
+                msgs.append(f"🔔 [{self.label}] صفقة {sym} اتقفلت على المنصة (وقف أو هدف).")
+                continue
+            px = prices.get(sym)
+            if px is None:
+                continue
+            long = meta["side"] == "long"
+            if (long and px < meta["sl"] * (1 - slip)) or (not long and px > meta["sl"] * (1 + slip)):
+                self.close(sym, "BACKUP_SL")
+                msgs.append(f"⚠️ [{self.label}] قفلت {sym} بالحماية الاحتياطية: "
+                            "السعر عدّى الوقف ووقف المنصة ماشتغلش.")
         return msgs

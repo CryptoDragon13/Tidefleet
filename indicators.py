@@ -32,16 +32,22 @@ def atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
     return true_range(df).ewm(alpha=1 / n, adjust=False).mean()
 
 
-def adx(df: pd.DataFrame, n: int = 14) -> pd.Series:
+def dmi(df: pd.DataFrame, n: int = 14):
+    """Return (ADX, +DI, -DI)."""
     up = df["high"].diff()
     dn = -df["low"].diff()
     plus_dm = np.where((up > dn) & (up > 0), up, 0.0)
     minus_dm = np.where((dn > up) & (dn > 0), dn, 0.0)
-    tr = true_range(df).ewm(alpha=1 / n, adjust=False).mean()
+    tr = true_range(df).ewm(alpha=1 / n, adjust=False).mean().replace(0, np.nan)
     pdi = 100 * pd.Series(plus_dm, index=df.index).ewm(alpha=1 / n, adjust=False).mean() / tr
     mdi = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=1 / n, adjust=False).mean() / tr
     dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
-    return dx.ewm(alpha=1 / n, adjust=False).mean().fillna(0)
+    return (dx.ewm(alpha=1 / n, adjust=False).mean().fillna(0),
+            pdi.fillna(0), mdi.fillna(0))
+
+
+def adx(df: pd.DataFrame, n: int = 14) -> pd.Series:
+    return dmi(df, n)[0]
 
 
 def bollinger_width(close: pd.Series, n=20, k=2.0) -> pd.Series:

@@ -1,6 +1,8 @@
-ccxt>=4.3
+ccxt>=4.5
 pandas>=2.0
 numpy>=1.24
 pyyaml>=6.0
 requests>=2.31
 psycopg[binary]>=3.2,<4
+cryptography>=42
+tzdata

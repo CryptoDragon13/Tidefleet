@@ -8,9 +8,13 @@ import json
 import logging
 import os
 import threading
+import time
 
 DB = os.getenv("DATABASE_URL")
 _lock = threading.Lock()
+log = logging.getLogger("storage")
+LOCK_ID = 727001          # Postgres advisory lock: only one bot instance trades
+_lock_conn = None
 
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS tradebot;
@@ -70,6 +74,73 @@ def put(key: str, value):
         data[key] = value
         with open("state.json", "w") as f:
             json.dump(data, f, indent=2)
+
+
+def delete(key: str):
+    if DB:
+        with connect() as db:
+            db.execute("DELETE FROM tradebot.kv WHERE key=%s", (key,))
+        return
+    with _lock:
+        if os.path.exists("state.json"):
+            with open("state.json") as f:
+                data = json.load(f)
+            data.pop(key, None)
+            with open("state.json", "w") as f:
+                json.dump(data, f, indent=2)
+
+
+def _try_lock() -> bool:
+    global _lock_conn
+    import psycopg
+    conn = psycopg.connect(DB, connect_timeout=8, prepare_threshold=None, autocommit=True)
+    ok = conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK_ID,)).fetchone()[0]
+    if ok:
+        _lock_conn = conn
+    else:
+        conn.close()
+    return ok
+
+
+def acquire_singleton():
+    """Block until this process is the only active bot.
+    During a Railway redeploy the old instance keeps the lock until it stops,
+    so two instances never trade (or poll Telegram) at the same time."""
+    if not DB:
+        return
+    waited = False
+    while True:
+        try:
+            if _try_lock():
+                log.info("singleton lock acquired")
+                return
+        except Exception as e:
+            log.warning("lock attempt failed: %s", type(e).__name__)
+        if not waited:
+            log.info("another bot instance is running; waiting for it to stop")
+            waited = True
+        time.sleep(5)
+
+
+def check_singleton():
+    """Keep the lock connection alive; if it dropped, take the lock again or exit."""
+    global _lock_conn
+    if not DB:
+        return
+    try:
+        _lock_conn.execute("SELECT 1")
+        return
+    except Exception:
+        log.warning("lock connection lost; re-acquiring")
+    for _ in range(12):
+        try:
+            if _try_lock():
+                return
+        except Exception:
+            pass
+        time.sleep(10)
+    log.critical("could not re-acquire singleton lock; exiting so Railway restarts us")
+    os._exit(1)
 
 
 def log_trade(mode: str, symbol: str, side: str, event: str, data: dict):

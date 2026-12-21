@@ -15,6 +15,8 @@ universe:
   quote: USDT
   top_n_by_volume: 40          # scan the 40 most liquid perpetuals
   min_24h_volume_usd: 20000000
+  min_volume_by_venue:         # smaller venues have less volume per coin
+    hyperliquid: 3000000
   crypto_only: true            # skip stock / commodity contracts (e.g. SOXL, TSLA, gold)
   blacklist: [USDC, FDUSD, TUSD, BUSD, DAI, USDE, USD1, PYUSD, RLUSD]
   exclude_bases: []

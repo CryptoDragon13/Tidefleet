@@ -93,7 +93,8 @@ class Market:
             syms.append(m["symbol"])
         tickers = self.ex.fetch_tickers(syms)
         vol = lambda s: (tickers.get(s) or {}).get("quoteVolume") or 0
-        ranked = [s for s in sorted(syms, key=vol, reverse=True) if vol(s) >= u["min_24h_volume_usd"]]
+        min_vol = (u.get("min_volume_by_venue") or {}).get(self.id, u["min_24h_volume_usd"])
+        ranked = [s for s in sorted(syms, key=vol, reverse=True) if vol(s) >= min_vol]
         out = ranked[: u["top_n_by_volume"]]
         sig = (len(out), len(tradfi))
         if sig != self._uni_log:

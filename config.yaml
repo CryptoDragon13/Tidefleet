@@ -31,7 +31,8 @@ strategy:
   min_score: 70        # 0-100, higher = fewer but stronger signals
   require_htf_trend: true
   elder_veto: true     # Elder: no longs on a red Impulse, no shorts on a green one
-  range_playbook: true # in sideways markets trade the range edges with reversal candles
+  range_playbook: false # range-edge trades lost money in the real-data test (-0.57R), off by default
+  entry_mode: pullback # only enter trends on a pullback (the one entry that tested positive)
   breakout_lookback: 20
   min_adx: 20
   rsi_long: [50, 70]
@@ -60,8 +61,8 @@ strategy:
     open_interest: 5
     smart_money: 8
   bonus:                       # price-action events added on top
-    candle: 8                  # x strength/3, full only near support/resistance
-    chart_pattern: 10
+    candle: 0                  # shown in the analysis, but as automatic triggers they lost money
+    chart_pattern: 0           # in 300 days of real data (see README "Calibration")
     pullback: 7
     signal_bar: 3
     divergence: 6
@@ -80,7 +81,7 @@ strategy:
 
 risk:
   risk_per_trade_pct: 0.01     # lose max 1% of account if SL hits
-  reward_risk: 2.0             # TP = 2x the SL distance
+  reward_risk: 2.5             # TP = 2.5x the SL distance (tested better than 2.0)
   sl_atr_mult: 1.5
   sl_mode: structure           # stop beyond the last swing (or "atr")
   min_room_r: 1.0              # skip if support/resistance is closer than 1R
@@ -127,4 +128,4 @@ backtest:
   slippage_pct: 0.0003
 
 diagnostics:
-  calibrate: true       # one-time real-data calibration logged at startup
+  calibrate: false      # set true to log a real-data calibration at startup

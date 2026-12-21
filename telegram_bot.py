@@ -28,13 +28,22 @@ class Telegram:
         self.chat = int(chat) if chat.lstrip("-").isdigit() else None
         self.on_message = None        # fn(message dict)
         self.on_callback = None       # fn(callback_query dict)
+        self._local = threading.local()
 
     @property
     def enabled(self):
         return bool(self.token)
 
+    def _http(self) -> requests.Session:
+        """One kept-alive HTTPS connection per thread (a new TLS handshake to Telegram
+        on every call costs several round trips from the server)."""
+        s = getattr(self._local, "s", None)
+        if s is None:
+            s = self._local.s = requests.Session()
+        return s
+
     def api(self, method, **kw):
-        r = requests.post(f"https://api.telegram.org/bot{self.token}/{method}", json=kw, timeout=40)
+        r = self._http().post(f"https://api.telegram.org/bot{self.token}/{method}", json=kw, timeout=40)
         if not r.ok:                  # never log the URL: it contains the token
             desc = ""
             try:
@@ -79,13 +88,16 @@ class Telegram:
             return False
 
     def answer(self, callback_id, text: str | None = None):
-        try:
-            kw = {"callback_query_id": callback_id}
-            if text:
-                kw["text"] = text[:190]
-            self.api("answerCallbackQuery", **kw)
-        except Exception:
-            pass
+        """Stop the button's loading spinner, in the background so the real work starts now."""
+        def run():
+            try:
+                kw = {"callback_query_id": callback_id}
+                if text:
+                    kw["text"] = text[:190]
+                self.api("answerCallbackQuery", **kw)
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
 
     def delete(self, chat, message_id) -> bool:
         try:

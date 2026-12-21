@@ -470,11 +470,13 @@ class UI:
                   "عملتلك مفتاح أمان. الجزء السري فاضل عندي ومش هيتبعت لأي حد، "
                   "وإنت هتدي Binance الجزء العام بس:\n\n"
                   "1. اتأكد إن حساب العقود (Futures) مفعّل على Binance الأول.\n"
-                  "2. من موقع Binance: الحساب ← API Management ← Create API ← <b>Self-generated</b>.\n"
-                  "3. الصق المفتاح العام ده (دوس عليه يتنسخ):\n"
+                  "2. 👛 محفظة العقود USDⓈ-M هي محفظة البوت: حوّل لها من Spot المبلغ اللي عايز البوت "
+                  "يتداول بيه بس (Assets ← Transfer). البوت مش هيقدر يلمس أي فلوس برّاها.\n"
+                  "3. من موقع Binance: الحساب ← API Management ← Create API ← <b>Self-generated</b>.\n"
+                  "4. الصق المفتاح العام ده (دوس عليه يتنسخ):\n"
                   f"<pre>{html.escape(pub.strip())}</pre>\n"
-                  "4. فعّل <b>Enable Futures</b> بس، وسيب السحب (Withdrawals) مقفول.\n"
-                  "5. Binance هيديك API Key، ابعتهولي هنا.\n\n"
+                  "5. فعّل <b>Enable Futures</b> بس. متفعّلش السحب (Withdrawals) ولا التحويل (Universal Transfer).\n"
+                  "6. Binance هيديك API Key، ابعتهولي هنا.\n\n"
                   "⏳ المفتاح ده صالح 30 دقيقة. لو لغيت، هعملك واحد جديد.",
                   keyboard([[("🔑 عندي مفتاح عادي و IP ثابت", f"c:h:{ex}:{env}")],
                             [("إلغاء", "x:cancel")]]), mid, html_mode=True)
@@ -521,8 +523,10 @@ class UI:
             if self.e.mode != env:
                 rows.append([(f"🔀 حوّل لل{ENV_LABEL[env]} دلوقتي", f"s:mode:{env}")])
             rows.append(self.back())
+            wallet = "رصيد محفظة العقود (محفظة البوت)" if ex == "binance" else "رصيد USDT"
             self.show(f"✅ اتربط حساب {SUPPORTED[ex]} ال{ENV_LABEL[env]}.\n"
-                      f"رصيد USDT: {usdt:,.2f}\nالمفاتيح متخزنة مشفّرة في: {where}", keyboard(rows), m)
+                      f"{wallet}: {usdt:,.2f} USDT\nالمفاتيح متخزنة مشفّرة في: {where}\n"
+                      "البوت يقدر يتداول بس، وميقدرش يسحب أو يحوّل فلوس.", keyboard(rows), m)
         self.spawn(job)
 
     # ---------- knowledge / performance / strategy test ----------

@@ -1,45 +1,45 @@
 """Backtest the strategy on historical data before risking money.
 
   python backtest.py --symbols BTC/USDT:USDT ETH/USDT:USDT SOL/USDT:USDT --days 180
-  python backtest.py --csv-dir data/          (files: SYMBOL_1h.csv, SYMBOL_4h.csv)
   python backtest.py --synthetic              (self-test, random data)
+  From Telegram: 🧪 اختبار الاستراتيجية (runs quick() on the active venue)
 
-Rules: signal on a closed candle, enter at NEXT candle's open, fees + slippage
-on both sides, if SL and TP are both touched in one candle we assume SL (conservative).
-BTC trend and relative strength are included. Open interest, funding and the
-smart-money factor have no long history, so they are left out here (live only).
+Rules: signal on a closed candle, enter at the NEXT candle's open, fees + slippage on
+both sides, if SL and TP are both touched in one candle we assume SL (conservative).
+Included: every base factor except open interest / funding / smart money / Fear & Greed
+(no long history), plus candles, chart patterns, structure, divergence, S/R room and the
+range playbook.
 """
 import argparse
-import glob
-import os
+import time
 
 import numpy as np
 import pandas as pd
 import yaml
 
-from strategy import align_closed, score_frame, trend_flags
+from strategy import align_closed, arrays, make_signal, price_action, score_frame, trend_flags
 
 TF_MIN = {"15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 1440}
 
 
-def fetch_history(symbol, tf, days, cfg):
-    import ccxt
-    ex = getattr(ccxt, cfg["exchange"]["id"])({"enableRateLimit": True,
-                                               "options": {"defaultType": "swap"}})
+def fetch_history(ex, symbol, tf, days):
+    """Page through candles with an existing ccxt instance."""
+    tf_ms = ex.parse_timeframe(tf) * 1000
     since = ex.milliseconds() - days * 86_400_000
     rows = []
-    while True:
+    while since < ex.milliseconds() - tf_ms:
         batch = ex.fetch_ohlcv(symbol, tf, since=since, limit=1000)
         if not batch:
             break
         rows += batch
-        since = batch[-1][0] + 1
-        if len(batch) < 2 or since >= ex.milliseconds():
+        nxt = batch[-1][0] + tf_ms
+        if nxt <= since:
             break
-    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
-    df = df.drop_duplicates("ts")
+        since = nxt
+    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"]).drop_duplicates("ts")
     df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
-    return df.set_index("ts").iloc[:-1]
+    df = df.set_index("ts").sort_index()
+    return df[df.index.astype("int64") // 10**6 + tf_ms <= ex.milliseconds()]   # closed candles only
 
 
 def synthetic(n_hours=6000, seed=0):
@@ -70,13 +70,16 @@ def btc_ctx(ltf, btc_ltf, btc_htf, htf_min, is_btc=False):
     return ctx
 
 
-def run_symbol(ltf, htf, cfg, htf_min, ctx=None):
-    s, r, b = cfg["strategy"], cfg["risk"], cfg["backtest"]
+def run_symbol(ltf, htf, cfg, htf_min, ctx=None, symbol=""):
+    s, b = cfg["strategy"], cfg["backtest"]
     df = score_frame(ltf, htf, cfg, htf_min, ctx)
+    arr = arrays(df)
     cost = b["fee_pct"] + b["slippage_pct"]
     trades, pos = [], None
-    o, h, l = df["open"].values, df["high"].values, df["low"].values
-    ls, ss, atr = df["long_score"].values, df["short_score"].values, df["atr"].values
+    o, h, l = arr["open"], arr["high"], arr["low"]
+    ls, ss = df["long_score"].to_numpy(), df["short_score"].to_numpy()
+    adx, rsi = arr["adx"], arr["rsi"]
+    thr = s["min_score"]
     for i in range(250, len(df) - 1):
         if pos:
             long = pos["side"] == "long"
@@ -86,46 +89,85 @@ def run_symbol(ltf, htf, cfg, htf_min, ctx=None):
                 px = pos["sl"] if hit_sl else pos["tp"]
                 d = 1 if long else -1
                 rmult = (d * (px - pos["entry"]) - cost * (pos["entry"] + px)) / pos["risk"]
-                trades.append({"time": df.index[i], "side": pos["side"], "R": rmult,
-                               "reason": "SL" if hit_sl else "TP"})
+                trades.append({"time": df.index[i], "symbol": symbol, "side": pos["side"], "R": rmult,
+                               "reason": "SL" if hit_sl else "TP", "setup": pos["setup"],
+                               "playbook": pos["playbook"]})
                 pos = None
             continue
-        side = None
-        if ls[i] >= s["min_score"] and ls[i] >= ss[i]:
-            side = "long"
-        elif ss[i] >= s["min_score"]:
-            side = "short"
-        if not side or not np.isfinite(atr[i]):
+        cand = max(ls[i], ss[i]) >= thr - 25 or (
+            s.get("range_playbook", True) and adx[i] < 20 and (rsi[i] < 45 or rsi[i] > 55))
+        if not cand:
+            continue
+        pa = price_action(df, i, cfg, arr)
+        sig = make_signal(df.iloc[i], pa, cfg)
+        if not sig:
             continue
         entry = o[i + 1]
-        dist = atr[i] * r["sl_atr_mult"]
-        if dist / entry > r["max_sl_pct"]:
+        shift = entry - sig["entry"]
+        sl, tp = sig["sl"] + shift, sig["tp"] + shift
+        risk = abs(entry - sl)
+        if risk <= 0:
             continue
-        sl = entry - dist if side == "long" else entry + dist
-        tp = entry + dist * r["reward_risk"] if side == "long" else entry - dist * r["reward_risk"]
-        pos = {"side": side, "entry": entry, "sl": sl, "tp": tp, "risk": dist}
+        pos = {"side": sig["side"], "entry": entry, "sl": sl, "tp": tp, "risk": risk,
+               "setup": sig["setup"], "playbook": sig["playbook"]}
     return trades
 
 
-def report(all_trades, cfg):
+def summarize(all_trades, cfg) -> dict | None:
     if not all_trades:
-        print("No trades. Try a lower min_score or more symbols/days.")
-        return
+        return None
     t = pd.DataFrame(all_trades).sort_values("time")
     risk = cfg["risk"]["risk_per_trade_pct"]
     eq = (1 + t["R"] * risk).cumprod()
-    dd = (eq / eq.cummax() - 1).min()
     wins = t[t["R"] > 0]
-    pf = wins["R"].sum() / abs(t.loc[t["R"] <= 0, "R"].sum() or np.nan)
-    print(f"Trades:         {len(t)}")
-    print(f"Win rate:       {len(wins)/len(t):.1%}")
-    print(f"Avg R / trade:  {t['R'].mean():+.3f}")
-    print(f"Profit factor:  {pf:.2f}")
-    print(f"Return:         {eq.iloc[-1]-1:+.1%}  (risking {risk:.1%} per trade)")
-    print(f"Max drawdown:   {dd:.1%}")
-    print(f"Longs/Shorts:   {(t.side=='long').sum()}/{(t.side=='short').sum()}")
-    t.to_csv("backtest_trades.csv", index=False)
-    print("Saved trades to backtest_trades.csv")
+    loss_sum = abs(t.loc[t["R"] <= 0, "R"].sum())
+    by_setup = (t.groupby("setup")["R"].agg(["count", "mean", lambda x: (x > 0).mean()])
+                .rename(columns={"<lambda_0>": "win"}).sort_values("count", ascending=False))
+    return {"trades": len(t), "win": len(wins) / len(t), "avg_r": float(t["R"].mean()),
+            "pf": float(wins["R"].sum() / loss_sum) if loss_sum else float("inf"),
+            "ret": float(eq.iloc[-1] - 1), "dd": float((eq / eq.cummax() - 1).min()),
+            "longs": int((t.side == "long").sum()), "shorts": int((t.side == "short").sum()),
+            "by_setup": by_setup, "by_playbook": t.groupby("playbook")["R"].agg(["count", "mean"]),
+            "frame": t}
+
+
+def report(all_trades, cfg):
+    sm = summarize(all_trades, cfg)
+    if not sm:
+        print("No trades. Try a lower min_score or more symbols/days.")
+        return
+    print(f"Trades:         {sm['trades']}")
+    print(f"Win rate:       {sm['win']:.1%}")
+    print(f"Avg R / trade:  {sm['avg_r']:+.3f}")
+    print(f"Profit factor:  {sm['pf']:.2f}")
+    print(f"Return:         {sm['ret']:+.1%}  (risking {cfg['risk']['risk_per_trade_pct']:.1%} per trade)")
+    print(f"Max drawdown:   {sm['dd']:.1%}")
+    print(f"Longs/Shorts:   {sm['longs']}/{sm['shorts']}")
+    print("By setup:\n", sm["by_setup"].head(12).round(3).to_string())
+    print("By playbook:\n", sm["by_playbook"].round(3).to_string())
+    sm["frame"].to_csv("backtest_trades.csv", index=False)
+
+
+def quick(cfg, market, symbols, days=120, log=None) -> dict | None:
+    """Backtest on real candles of the active venue (used from Telegram)."""
+    ex = market.ex
+    s = cfg["strategy"]
+    tf, htf = s["timeframe"], s["htf"]
+    htf_min = TF_MIN[htf]
+    btc = market.symbol_for_base("BTC")
+    b1 = fetch_history(ex, btc, tf, days)
+    b4 = fetch_history(ex, btc, htf, days + 60)
+    trades = []
+    for sym in symbols:
+        t0 = time.time()
+        l1 = b1 if sym == btc else fetch_history(ex, sym, tf, days)
+        l4 = b4 if sym == btc else fetch_history(ex, sym, htf, days + 60)
+        if len(l1) < 300 or len(l4) < 210:
+            continue
+        trades += run_symbol(l1, l4, cfg, htf_min, btc_ctx(l1, b1, b4, htf_min, is_btc=sym == btc), sym)
+        if log:
+            log(f"backtest {sym}: {len(l1)} candles, {time.time() - t0:.1f}s")
+    return summarize(trades, cfg)
 
 
 def main():
@@ -133,34 +175,21 @@ def main():
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--symbols", nargs="*")
     ap.add_argument("--days", type=int, default=180)
-    ap.add_argument("--csv-dir")
     ap.add_argument("--synthetic", action="store_true")
     a = ap.parse_args()
     cfg = yaml.safe_load(open(a.config))
-    tf, htf = cfg["strategy"]["timeframe"], cfg["strategy"]["htf"]
-    htf_min = TF_MIN[htf]
-    trades = []
+    htf_min = TF_MIN[cfg["strategy"]["htf"]]
     if a.synthetic:
         b1, b4 = synthetic(seed=99)
+        trades = []
         for seed in range(5):
             ltf, hdf = synthetic(seed=seed)
-            trades += run_symbol(ltf, hdf, cfg, htf_min, btc_ctx(ltf, b1, b4, htf_min))
-    elif a.csv_dir:
-        for f in glob.glob(os.path.join(a.csv_dir, f"*_{tf}.csv")):
-            base = f[: -len(f"_{tf}.csv")]
-            rd = lambda p: pd.read_csv(p, parse_dates=["ts"], index_col="ts")
-            trades += run_symbol(rd(f), rd(f"{base}_{htf}.csv"), cfg, htf_min)
-    else:
-        print("fetching BTC/USDT:USDT (market context)")
-        b1 = fetch_history("BTC/USDT:USDT", tf, a.days, cfg)
-        b4 = fetch_history("BTC/USDT:USDT", htf, a.days + 40, cfg)
-        for sym in a.symbols or ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"]:
-            print("fetching", sym)
-            l1 = b1 if sym.startswith("BTC/") else fetch_history(sym, tf, a.days, cfg)
-            l4 = b4 if sym.startswith("BTC/") else fetch_history(sym, htf, a.days + 40, cfg)
-            trades += run_symbol(l1, l4, cfg, htf_min,
-                                 btc_ctx(l1, b1, b4, htf_min, is_btc=sym.startswith("BTC/")))
-    report(trades, cfg)
+            trades += run_symbol(ltf, hdf, cfg, htf_min, btc_ctx(ltf, b1, b4, htf_min), f"SYN{seed}")
+        return report(trades, cfg)
+    from exchange import Market
+    m = Market(cfg["exchange"]["id"])
+    sm = quick(cfg, m, a.symbols or [m.symbol_for_base(x) for x in ("BTC", "ETH", "SOL")], a.days, print)
+    report(sm["frame"].to_dict("records") if sm else [], cfg)
 
 
 if __name__ == "__main__":

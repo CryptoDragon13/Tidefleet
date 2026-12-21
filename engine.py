@@ -18,7 +18,9 @@ from copytrade import CopyTrader, base_to_hl_coin, hl_coin_to_base, short_addr
 from exchange import (ENV_LABEL, NEEDS_PASSWORD, SUPPORTED, LiveBroker, Market,
                       PaperBroker, make_ccxt)
 from risk import RiskManager
-from strategy import FACTORS, make_signal, score_frame, trend_flags
+from patterns import CANDLE_NAMES, PATTERN_NAMES
+from strategy import (BONUS_NAMES, FACTORS, PENALTY_NAMES, make_signal, price_action,
+                      score_frame, trend_flags)
 
 log = logging.getLogger("engine")
 LIVE_CONFIRM = "I_UNDERSTAND_THE_RISK"
@@ -46,12 +48,24 @@ def fmt_price(x) -> str:
     return f"{float(x):.6g}" if x is not None else "-"
 
 
+def setup_label(setup: str | None) -> str:
+    if not setup:
+        return "-"
+    if setup.startswith("range_"):
+        return "تداول النطاق + " + CANDLE_NAMES.get(setup[6:], setup[6:])
+    return (PATTERN_NAMES.get(setup) or CANDLE_NAMES.get(setup) or
+            {"trend": "مع الترند", "pullback": "دخول بعد تصحيح"}.get(setup, setup))
+
+
 def fmt_signal(sig: dict) -> str:
     arrow = "🟢 LONG" if sig["side"] == "long" else "🔴 SHORT"
-    lines = [f"{sig['symbol']} {arrow} | قوة {sig['score']:.0f}/100",
+    lines = [f"{sig['symbol']} {arrow} | قوة {sig['score']:.0f}/100 | {setup_label(sig.get('setup'))}",
              f"دخول {fmt_price(sig['entry'])} | وقف {fmt_price(sig['sl'])} | هدف {fmt_price(sig['tp'])}"]
-    if sig.get("factors"):
-        lines.append("✅ " + "، ".join(FACTORS[k] for k in sig["factors"][:5]))
+    why = [FACTORS[k] for k in sig.get("factors", [])[:3]] + [BONUS_NAMES[k] for k in sig.get("bonuses", [])[:3]]
+    if why:
+        lines.append("✅ " + "، ".join(why))
+    if sig.get("penalties"):
+        lines.append("⚠️ " + "، ".join(PENALTY_NAMES[k] for k in sig["penalties"][:2]))
     return "\n".join(lines)
 
 
@@ -66,6 +80,8 @@ class Engine:
         self._btc = None
         self._copy_skip: dict = {}
         self._acct_cache: dict = {}
+        self._fng = None
+        self._bt_running = False
         self._cfg = self.build_cfg()
         self.risk = RiskManager(self)
         self.copy = CopyTrader(self)
@@ -252,15 +268,29 @@ class Engine:
             self._btc = None
         return self._btc
 
+    def fear_greed(self) -> int | None:
+        """Crypto Fear & Greed index (0-100), cached for an hour."""
+        now = time.time()
+        if self._fng and now - self._fng[0] < 3600:
+            return self._fng[1]
+        try:
+            r = requests.get("https://api.alternative.me/fng/?limit=1", timeout=10)
+            value = int(r.json()["data"][0]["value"])
+        except Exception as e:
+            log.debug("fear & greed: %s", e)
+            value = self._fng[1] if self._fng else None
+        self._fng = (now, value)
+        return value
+
     def compute(self, sym: str, oi: str = "auto", hard_filter: bool = True):
-        """Return (scored dataframe, context) or (None, None)."""
+        """Return (scored dataframe, context, price-action for the last candle) or (None,)*3."""
         s = self._cfg["strategy"]
         ltf = self.market.ohlcv(sym, s["timeframe"], 500)
         htf = self.market.ohlcv(sym, s["htf"], 500)
         if len(ltf) < 250 or len(htf) < 210:
-            return None, None
+            return None, None, None
         htf_min = self.market.ex.parse_timeframe(s["htf"]) // 60
-        ctx = {"funding": self.market.funding_rate(sym)}
+        ctx = {"funding": self.market.funding_rate(sym), "fng": self.fear_greed()}
         b = self.btc_context()
         if b:
             ctx["btc_up"], ctx["btc_down"] = b["up"], b["down"]
@@ -270,22 +300,23 @@ class Engine:
         if smart is not None:
             ctx["smart"] = smart
         df = score_frame(ltf, htf, self._cfg, htf_min, ctx, hard_filter)
-        last = df.iloc[-1]
-        near = max(last["long_score"], last["short_score"]) >= s["min_score"] - 12
+        pa = price_action(df, len(df) - 1, self._cfg, hard_filter=hard_filter)
+        near = max(pa["long"]["score"], pa["short"]["score"]) >= s["min_score"] - 12
         if oi == "always" or (oi == "auto" and near):
             ctx["oi_change"] = self.market.oi_change(sym, s["oi_hours"])
             if ctx["oi_change"] is not None:
                 df = score_frame(ltf, htf, self._cfg, htf_min, ctx, hard_filter)
-        return df, ctx
+                pa = price_action(df, len(df) - 1, self._cfg, hard_filter=hard_filter)
+        return df, ctx, pa
 
     def scan(self) -> list[dict]:
         found = []
         for sym in self.market.universe(self._cfg):
             try:
-                df, ctx = self.compute(sym)
+                df, ctx, pa = self.compute(sym)
                 if df is None:
                     continue
-                sig = make_signal(df.iloc[-1], self._cfg)
+                sig = make_signal(df.iloc[-1], pa, self._cfg)
                 if sig:
                     sig["symbol"] = sym
                     found.append(sig)
@@ -297,7 +328,7 @@ class Engine:
 
     def resolve_symbol(self, text: str) -> str | None:
         t = text.strip().upper().replace(" ", "")
-        for junk in (":USDT", "/USDT", "USDT", "/", "-PERP", "PERP"):
+        for junk in (":USDT", "/USDT", ":USDC", "/USDC", "USDT", "USDC", "/", "-PERP", "PERP"):
             t = t.replace(junk, "")
         for base in (t, "1000" + t, "k" + t, t.replace("1000", "", 1), hl_coin_to_base(text.strip())):
             if base:
@@ -312,56 +343,72 @@ class Engine:
         sym = self.resolve_symbol(text)
         if not sym:
             return f"❌ مش لاقي عقد دائم لـ {text.strip()} على {SUPPORTED.get(self.market.id, self.market.id)}", None
-        df, ctx = self.compute(sym, oi="always")
+        df, ctx, pa = self.compute(sym, oi="always")
         if df is None:
             return f"❌ مفيش بيانات كفاية عن {sym} (عملة جديدة؟)", None
         row = df.iloc[-1]
         s = self._cfg["strategy"]
-        side = "long" if row["long_score"] >= row["short_score"] else "short"
+        side = "long" if pa["long"]["score"] >= pa["short"]["score"] else "short"
+        info = pa[side]
         prefix = "L_" if side == "long" else "S_"
+        regime = {"trend": "ترند", "range": "نطاق عرضي", "mixed": "مختلط"}[pa["regime"]]
+        st = {"up": "قمم وقيعان صاعدة 📈", "down": "قمم وقيعان هابطة 📉", "range": "عرضي ↔️",
+              "unknown": "مش واضح"}[pa["structure"]]
         lines = [f"🧠 تحليل {sym}",
-                 f"السعر: {fmt_price(row['close'])} | التذبذب (ATR): {row['atr'] / row['close']:.2%}",
-                 f"🟢 لونج: {row['long_score']:.0f}/100 | 🔴 شورت: {row['short_score']:.0f}/100",
-                 f"الاتجاه الأقوى: {'لونج 🟢' if side == 'long' else 'شورت 🔴'}", ""]
+                 f"السعر: {fmt_price(row['close'])} | التذبذب: {row['atr'] / row['close']:.2%} | السوق: {regime}",
+                 f"🟢 لونج: {pa['long']['score']:.0f}/100 | 🔴 شورت: {pa['short']['score']:.0f}/100",
+                 f"الاتجاه الأقوى: {'لونج 🟢' if side == 'long' else 'شورت 🔴'}", "", "📐 العوامل:"]
         for k, name in FACTORS.items():
             if prefix + k in row.index:
                 lines.append(("✅ " if row[prefix + k] >= 0.5 else "❌ ") + name)
             else:
                 lines.append("➖ " + name + " (مفيش بيانات)")
-        pens = []
-        if row["pen_" + side] > 0:
-            if (side == "long" and row["ext"] > s["max_extension_atr"]) or \
-               (side == "short" and row["ext"] < -s["max_extension_atr"]):
-                pens.append("السعر بعيد قوي عن المتوسط (دخول متأخر)")
-            f = ctx.get("funding")
-            if f is not None and abs(f) > s["funding_extreme"]:
-                pens.append("التمويل (funding) عالي والصفقة مزدحمة")
-            sm = ctx.get("smart")
-            if sm and ((side == "long" and sm[1] > sm[0]) or (side == "short" and sm[0] > sm[1])):
-                pens.append("المحافظ الكبيرة في الاتجاه العكسي")
+        lines += ["", "🕯 الشموع اليابانية: " + ("، ".join(
+            f"{CANDLE_NAMES[x['name']]} ({'شرائي' if x['dir'] == 'bull' else 'بيعي' if x['dir'] == 'bear' else 'محايد'})"
+            for x in pa["candles"]) or "مفيش نموذج على آخر شمعة")]
+        if pa["patterns"]:
+            for p in pa["patterns"]:
+                lines.append(f"📊 {PATTERN_NAMES[p['name']]} ({'صاعد' if p['dir'] == 'bull' else 'هابط'}): "
+                             f"اختراق عند {fmt_price(p['level'])} | الهدف {fmt_price(p['target'])}")
+        else:
+            lines.append("📊 النماذج الفنية: مفيش نموذج مكتمل دلوقتي")
+        lines.append(f"🏗 هيكل السوق: {st}" + (f" | كسر هيكل {'لفوق' if pa['bos'] == 'up' else 'لتحت'}" if pa["bos"] else ""))
+        sup, res = pa["support"], pa["resistance"]
+        lines.append(f"🧲 دعم: {fmt_price(sup['price']) + ' (' + str(sup['touches']) + ' لمسات)' if sup else '-'} | "
+                     f"مقاومة: {fmt_price(res['price']) + ' (' + str(res['touches']) + ' لمسات)' if res else '-'}")
+        if info["room_r"] is not None:
+            lines.append(f"📏 المساحة لحد أقرب {'مقاومة' if side == 'long' else 'دعم'}: {info['room_r']:.1f}R")
+        div = pa["divergence"]
+        lines.append("〰️ دايفرجنس RSI: " + ({"bull": "شرائي", "bear": "بيعي"}.get(div) or "مفيش"))
+        lines.append("🚦 Elder Impulse: " + {"green": "أخضر (شراء مسموح)", "red": "أحمر (شراء ممنوع)",
+                                            "blue": "أزرق (محايد)"}[row["impulse"]])
+        fng = ctx.get("fng")
+        if fng is not None:
+            mood = "خوف شديد" if fng <= 20 else "خوف" if fng < 45 else "محايد" if fng <= 55 else "طمع" if fng < 80 else "طمع شديد"
+            lines.append(f"😱 مؤشر الخوف والطمع: {fng} ({mood})")
+        fr, oi, sm = ctx.get("funding"), ctx.get("oi_change"), ctx.get("smart")
+        lines.append(f"RSI {row['rsi']:.0f} | ADX {row['adx']:.0f}" + (f" | Funding {fr * 100:.3f}%" if fr is not None else ""))
+        lines.append(f"Open Interest ({s['oi_hours']} ساعات): {oi:+.1%}" if oi is not None else "Open Interest: مش متاح")
+        lines.append(f"المحافظ الأكثر ربحًا: {sm[0]} لونج / {sm[1]} شورت" if sm else "المحافظ الأكثر ربحًا: لسه بتتحمل")
+        lines.append("البيتكوين: " + ("صاعد 📈" if ctx.get("btc_up") else "هابط 📉" if ctx.get("btc_down") else "عرضي ↔️"))
+        if info["why_bonus"]:
+            lines.append("➕ " + "، ".join(BONUS_NAMES[k] for k, _ in info["why_bonus"]))
+        if info["why_pen"]:
+            lines.append("⚠️ " + "، ".join(PENALTY_NAMES[k] for k in info["why_pen"]))
         if s.get("require_htf_trend", True) and not row["htf_up" if side == "long" else "htf_down"]:
-            pens.append("عكس ترند الـ 4 ساعات (البوت مش بيدخل عكسه)")
-        if pens:
-            lines += ["", "⚠️ " + " | ".join(pens)]
-        fr = ctx.get("funding")
-        oi = ctx.get("oi_change")
-        sm = ctx.get("smart")
-        lines += ["",
-                  f"RSI {row['rsi']:.0f} | ADX {row['adx']:.0f} | "
-                  f"Funding {fr * 100:.3f}%" if fr is not None else f"RSI {row['rsi']:.0f} | ADX {row['adx']:.0f}",
-                  f"Open Interest ({s['oi_hours']} ساعات): {oi:+.1%}" if oi is not None else "Open Interest: مش متاح",
-                  f"المحافظ الأكثر ربحًا: {sm[0]} لونج / {sm[1]} شورت" if sm else "المحافظ الأكثر ربحًا: لسه بتتحمل",
-                  "البيتكوين: " + ("صاعد 📈" if ctx.get("btc_up") else "هابط 📉" if ctx.get("btc_down") else "عرضي ↔️")]
-        tail = df.iloc[-50:]
-        lines.append(f"دعم قريب: {fmt_price(tail['low'].min())} | مقاومة قريبة: {fmt_price(tail['high'].max())}")
-        sig = make_signal(row, self._cfg)
+            lines.append("⛔ عكس ترند الـ 4 ساعات (البوت مش بيدخل ترند عكسه)")
+        if s.get("elder_veto", True) and row["impulse"] == ("red" if side == "long" else "green"):
+            lines.append("⛔ قاعدة Elder: مفيش " + ("شراء والدفع أحمر" if side == "long" else "بيع والدفع أخضر"))
+        sig = make_signal(row, pa, self._cfg)
         if sig:
             sig["symbol"] = sym
-            lines += ["", f"📌 إشارة {'لونج' if sig['side'] == 'long' else 'شورت'}: دخول {fmt_price(sig['entry'])}"
-                          f" | وقف {fmt_price(sig['sl'])} | هدف {fmt_price(sig['tp'])}"
-                          f" (ربح/مخاطرة {self._cfg['risk']['reward_risk']:g})"]
+            tgt = "نسبة ربح/مخاطرة" if sig["target_src"] == "RR" else (
+                "حدود النطاق" if sig["target_src"] == "range" else PATTERN_NAMES.get(sig["target_src"], sig["target_src"]))
+            lines += ["", f"📌 إشارة {'لونج' if sig['side'] == 'long' else 'شورت'} ({setup_label(sig['setup'])}):",
+                      f"دخول {fmt_price(sig['entry'])} | وقف {fmt_price(sig['sl'])} | هدف {fmt_price(sig['tp'])}",
+                      f"الوقف ورا آخر قاع/قمة، والهدف من: {tgt}"]
         else:
-            lines += ["", f"⏸ مفيش إشارة دخول دلوقتي (المطلوب {s['min_score']}/100 مع الترند)."]
+            lines += ["", f"⏸ مفيش إشارة دخول دلوقتي (المطلوب {s['min_score']}/100)."]
         return "\n".join(lines), sig
 
     # ---------------- execution ----------------
@@ -396,7 +443,7 @@ class Engine:
                         self.notify(msg)
                     return msg
                 fill = self.broker.open(sym, sig["side"], qty, lev, sig["sl"], sig["tp"],
-                                        source=source, leaders=leaders)
+                                        source=source, leaders=leaders, setup=sig.get("setup"))
             except Exception as e:
                 msg = f"❌ فشل فتح {sym}: {e}"
                 log.error(msg)
@@ -406,7 +453,9 @@ class Engine:
             self.risk.mark_trade(sym)
             storage.log_trade(self.mode, sym, sig["side"], "OPEN",
                               {"entry": fill, "sl": sig["sl"], "tp": sig["tp"], "qty": qty,
-                               "lev": lev, "source": source})
+                               "lev": lev, "source": source, "setup": sig.get("setup"),
+                               "score": round(sig.get("score", 0), 1),
+                               "reasons": (sig.get("factors") or []) + (sig.get("bonuses") or [])})
             msg = (f"✅ [{ENV_LABEL[self.mode]}] فتحت صفقة x{lev} | {head} {note}\n"
                    + fmt_signal({**sig, "entry": fill}))
             if notify:
@@ -502,20 +551,20 @@ class Engine:
                 continue
             note = f"({len(holders)} محافظ من الأكثر ربحًا فتحوا {'لونج' if side == 'long' else 'شورت'})"
             try:
-                df, _ = self.compute(sym, hard_filter=False)
+                df, _, pa = self.compute(sym, hard_filter=False)
             except Exception as e:
                 log.warning("copy analysis %s: %s", sym, e)
                 continue
             if df is None:
                 continue
             row = df.iloc[-1]
-            same, against = row[f"{side}_score"], row[f"{other}_score"]
+            same, against = pa[side]["score"], pa[other]["score"]
             if c["require_ta_confirmation"] and (same < c["min_ta_score"] or against >= s["min_score"]):
                 self._copy_skip[key] = time.time()
                 self.notify(f"🐋 {sym}: {note}\n⏭ مانسختهاش لأن التحليل الفني ضدها "
                             f"({same:.0f}/100 معاها، {against:.0f}/100 ضدها).")
                 continue
-            sig = make_signal(row, self._cfg, force_side=side)
+            sig = make_signal(row, pa, self._cfg, force_side=side)
             if not sig:
                 self._copy_skip[key] = time.time()
                 continue
@@ -523,6 +572,72 @@ class Engine:
             res = self.open_trade(sig, "copy", leaders=holders, note=note)
             if res and res.startswith("⏭"):
                 self._copy_skip[key] = time.time()
+
+    def quick_backtest(self, days: int = 120) -> str:
+        """Backtest the current settings on real candles of the active venue."""
+        if self.market is None:
+            return "❌ مش متصل بالمنصة"
+        if self._bt_running:
+            return "⏳ فيه اختبار شغال دلوقتي، استنى لما يخلص."
+        import backtest
+        self._bt_running = True
+        try:
+            uni = self.market.universe(self._cfg)
+            core = [self.market.symbol_for_base(b) for b in ("BTC", "ETH", "SOL")]
+            syms = [x for x in core if x] + [x for x in uni if x not in core][:3]
+            t0 = time.time()
+            sm = backtest.quick(self._cfg, self.market, syms, days, log=log.info)
+        finally:
+            self._bt_running = False
+        if not sm:
+            return "مفيش صفقات طلعت في الفترة دي بالإعدادات الحالية."
+        lines = [f"🧪 نتيجة الاختبار على بيانات حقيقية ({days} يوم، {len(syms)} عملات، "
+                 f"{SUPPORTED.get(self.market.id, self.market.id)})",
+                 f"صفقات: {sm['trades']} | كسب: {sm['win']:.0%} | متوسط: {sm['avg_r']:+.2f}R",
+                 f"معامل الربح: {sm['pf']:.2f} | العائد: {sm['ret']:+.1%} | أقصى نزول: {sm['dd']:.1%}",
+                 f"(بمخاطرة {self._cfg['risk']['risk_per_trade_pct']:.1%} للصفقة، بعد العمولات)", "",
+                 "حسب نوع الدخول:"]
+        for name, r in sm["by_setup"].head(8).iterrows():
+            lines.append(f"• {setup_label(name)}: {int(r['count'])} صفقة | كسب {r['win']:.0%} | {r['mean']:+.2f}R")
+        verdict = ("✅ الاستراتيجية كسبانة في الفترة دي" if sm["pf"] >= 1.2 and sm["avg_r"] > 0.1 else
+                   "⚠️ النتيجة ضعيفة، الأفضل تفضل على الورقي أو تعلّي قوة الإشارة" if sm["avg_r"] > 0 else
+                   "❌ خسرانة في الفترة دي، ماتشغلهاش بفلوس حقيقية بالإعدادات دي")
+        lines += ["", verdict, f"⏱ {time.time() - t0:.0f} ثانية. الأداء اللي فات مش ضمان للجاي."]
+        return "\n".join(lines)
+
+    def performance_text(self) -> str:
+        """Trade journal statistics (Douglas: judge the edge over many trades, not one)."""
+        rows = [t for t in storage.closed_trades(500) if t.get("R") is not None]
+        if not rows:
+            return ("🏆 الأداء\nلسه مفيش صفقات مقفولة كفاية. البوت بيسجل كل صفقة بنتيجتها بالـ R "
+                    "(الربح أو الخسارة مقسوم على المخاطرة)، وهيطلع الإحصائيات هنا.")
+
+        def block(title, rs):
+            n = len(rs)
+            wins = [r for r in rs if r > 0]
+            loss = abs(sum(r for r in rs if r <= 0))
+            pf = (sum(wins) / loss) if loss else float("inf")
+            return (f"{title}: {n} صفقة | كسب {len(wins) / n:.0%} | متوسط {sum(rs) / n:+.2f}R | "
+                    f"معامل ربح {pf:.2f}" if n else f"{title}: مفيش")
+
+        lines = ["🏆 أداء البوت (من سجل الصفقات)", block("الكل", [t["R"] for t in rows]), ""]
+        by_mode, by_src, by_setup = {}, {}, {}
+        for t in rows:
+            by_mode.setdefault(ENV_LABEL.get(t.get("mode"), t.get("mode")), []).append(t["R"])
+            by_src.setdefault(SOURCE_LABEL.get(t.get("source"), "✋ يدوي"), []).append(t["R"])
+            by_setup.setdefault(setup_label(t.get("setup")), []).append(t["R"])
+        lines += [block(k, v) for k, v in by_mode.items()] + [""]
+        lines += [block(k, v) for k, v in by_src.items()] + ["", "حسب نوع الدخول:"]
+        for k, v in sorted(by_setup.items(), key=lambda kv: -len(kv[1]))[:8]:
+            lines.append(block(k, v))
+        streak = self.risk.losing_streak()
+        pct, note = self.risk.risk_pct()
+        lines += ["", f"خسارات متتالية دلوقتي: {streak} | المخاطرة الحالية: {pct:.2%} للصفقة"]
+        if note:
+            lines.append("⚠️ " + note)
+        if any(t.get("estimated") for t in rows):
+            lines.append("ℹ️ صفقات المنصة اللي اتقفلت بالوقف أو الهدف نتيجتها تقديرية.")
+        return "\n".join(lines)
 
     def wallets_text(self, limit: int = 10) -> str:
         ws = self.copy.wallets

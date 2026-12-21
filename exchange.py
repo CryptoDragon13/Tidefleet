@@ -90,6 +90,10 @@ class Market:
             if u.get("crypto_only", True) and is_tradfi(m):
                 tradfi.append(m["base"])
                 continue
+            onboard = (m.get("info") or {}).get("onboardDate")
+            if onboard and u.get("min_listing_days") and \
+                    self.ex.milliseconds() - int(onboard) < u["min_listing_days"] * 86_400_000:
+                continue                       # too new: easy to manipulate, no history
             syms.append(m["symbol"])
         tickers = self.ex.fetch_tickers(syms)
         vol = lambda s: (tickers.get(s) or {}).get("quoteVolume") or 0
@@ -189,14 +193,14 @@ class PaperBroker:
                         "source": p.get("source", "analysis"), "managed": True}
         return out
 
-    def open(self, sym, side, qty, lev, sl, tp, source="analysis", leaders=None) -> float:
+    def open(self, sym, side, qty, lev, sl, tp, source="analysis", leaders=None, setup=None) -> float:
         px = self.m.last_prices([sym]).get(sym)
         if not px:
             raise RuntimeError("مش قادر أجيب السعر")
         self.st["cash"] -= px * qty * self.fee
         self.st["positions"][sym] = {"side": side, "qty": qty, "entry": px, "lev": lev,
                                      "sl": sl, "tp": tp, "opened": time.time(),
-                                     "source": source, "leaders": leaders or []}
+                                     "source": source, "leaders": leaders or [], "setup": setup}
         self._save()
         return px
 
@@ -210,9 +214,11 @@ class PaperBroker:
         self.st["cash"] += pnl
         del self.st["positions"][sym]
         self._save()
+        risk_usd = abs(p["entry"] - p["sl"]) * p["qty"]
         storage.log_trade("paper", sym, p["side"], reason,
                           {"entry": p["entry"], "exit": px, "pnl": round(pnl, 4),
-                           "source": p.get("source", "analysis")})
+                           "R": round(pnl / risk_usd, 3) if risk_usd else None,
+                           "source": p.get("source", "analysis"), "setup": p.get("setup")})
         return pnl
 
     def sync(self) -> list[str]:
@@ -350,7 +356,7 @@ class LiveBroker:
         self.ex.create_order(sym, "market", close_o, amount, None,
                              {"takeProfitPrice": tp_p, "reduceOnly": True})
 
-    def open(self, sym, side, qty, lev, sl, tp, source="analysis", leaders=None) -> float:
+    def open(self, sym, side, qty, lev, sl, tp, source="analysis", leaders=None, setup=None) -> float:
         if sym not in self.ex.markets:
             raise RuntimeError("العملة دي مش موجودة على حسابك في المنصة")
         m = self.ex.market(sym)
@@ -393,7 +399,7 @@ class LiveBroker:
         fill = float(order.get("average") or order.get("price") or px)
         self.meta[sym] = {"side": side, "entry": fill, "sl": sl, "tp": tp, "lev": lev,
                           "qty": amount * cs, "source": source, "leaders": leaders or [],
-                          "opened": time.time()}
+                          "opened": time.time(), "setup": setup}
         self._save()
         return fill
 
@@ -413,8 +419,18 @@ class LiveBroker:
         self._save()
         storage.log_trade(self.env, sym, meta.get("side") or (pos or {}).get("side", "?"), reason,
                           {"pnl": round(pnl, 4) if pnl is not None else None,
-                           "source": meta.get("source", "manual")})
+                           "R": self._r_multiple(meta, (pos or {}).get("markPrice")),
+                           "source": meta.get("source", "manual"), "setup": meta.get("setup")})
         return pnl
+
+    @staticmethod
+    def _r_multiple(meta, exit_px):
+        try:
+            entry, sl = float(meta["entry"]), float(meta["sl"])
+            d = 1 if meta["side"] == "long" else -1
+            return round(d * (float(exit_px) - entry) / abs(entry - sl), 3)
+        except Exception:
+            return None
 
     def sync(self) -> list[str]:
         """Detect trades closed on the exchange (SL/TP hit) and enforce a backup stop."""
@@ -429,8 +445,18 @@ class LiveBroker:
                 self._cancel_all(sym)        # remove the leftover SL or TP order
                 self.meta.pop(sym, None)
                 self._save()
+                px = prices.get(sym)
+                long = meta["side"] == "long"
+                rr = abs(meta["tp"] - meta["entry"]) / max(abs(meta["entry"] - meta["sl"]), 1e-12)
+                if px and ((long and px >= meta["tp"] * 0.997) or (not long and px <= meta["tp"] * 1.003)):
+                    r_est = rr                      # most likely the take profit
+                elif px and ((long and px <= meta["sl"] * 1.003) or (not long and px >= meta["sl"] * 0.997)):
+                    r_est = -1.0                    # most likely the stop loss
+                else:
+                    r_est = self._r_multiple(meta, px)
                 storage.log_trade(self.env, sym, meta["side"], "CLOSED",
-                                  {"source": meta.get("source")})
+                                  {"source": meta.get("source"), "setup": meta.get("setup"),
+                                   "R": round(r_est, 3) if r_est is not None else None, "estimated": True})
                 msgs.append(f"🔔 [{self.label}] صفقة {sym} اتقفلت على المنصة (وقف أو هدف).")
                 continue
             px = prices.get(sym)

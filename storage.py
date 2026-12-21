@@ -165,6 +165,25 @@ def recent_trades(limit: int = 10) -> list[dict]:
     return list(reversed(get("trade_log", [])[-limit:]))
 
 
+def closed_trades(limit: int = 500, mode: str | None = None) -> list[dict]:
+    """Closing events (TP, SL, MANUAL, ...) newest first, with R and setup when known."""
+    if DB:
+        q = "SELECT mode,symbol,side,event,data,at FROM tradebot.trades WHERE event <> 'OPEN'"
+        args = []
+        if mode:
+            q += " AND mode=%s"
+            args.append(mode)
+        q += " ORDER BY id DESC LIMIT %s"
+        args.append(limit)
+        with connect() as db:
+            rows = db.execute(q, args).fetchall()
+        return [{"mode": m, "symbol": s_, "side": sd, "event": e, **d, "at": a.isoformat()}
+                for m, s_, sd, e, d, a in rows]
+    out = [t for t in reversed(get("trade_log", [])) if t.get("event") != "OPEN"
+           and (mode is None or t.get("mode") == mode)]
+    return out[:limit]
+
+
 def vault_secret(name: str) -> str:
     """Read a secret from Supabase Vault (same place Tidefleet kept BOT_TOKEN)."""
     if not DB:

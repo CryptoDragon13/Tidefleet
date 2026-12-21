@@ -100,6 +100,9 @@ def main():
     tg.start()
     threading.Thread(target=copy_loop, args=(engine,), daemon=True).start()
     threading.Thread(target=venue_check, daemon=True).start()
+    if engine.cfg.get("diagnostics", {}).get("calibrate"):
+        import diagnostics
+        threading.Thread(target=diagnostics.calibrate, args=(engine.cfg,), daemon=True).start()
     time.sleep(3)
     ui.home(header="🤖 البوت اشتغل. كل التحكم من الزراير تحت 👇")
 

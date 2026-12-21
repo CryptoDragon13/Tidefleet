@@ -13,19 +13,50 @@ class RiskManager:
     def r(self) -> dict:
         return self.e.cfg["risk"]
 
+    def _drawdown(self, key: str, period: str, equity: float) -> float:
+        recs = storage.get(key, {}) or {}
+        rec = recs.get(self.e.mode)
+        if not rec or rec.get("period") != period or not rec.get("start"):
+            rec = {"period": period, "start": equity}
+            recs[self.e.mode] = rec
+            storage.put(key, recs)
+        return 1 - equity / rec["start"]
+
     def trading_halted(self, equity: float) -> str | None:
-        """Pause new trades for the rest of the UTC day after the daily loss limit."""
-        today = time.strftime("%Y-%m-%d", time.gmtime())
-        days = storage.get("risk_day", {}) or {}
-        rec = days.get(self.e.mode)
-        if not rec or rec.get("day") != today or not rec.get("start"):
-            rec = {"day": today, "start": equity}
-            days[self.e.mode] = rec
-            storage.put("risk_day", days)
-        dd = 1 - equity / rec["start"]
+        """Daily loss limit, and Elder's 6% rule: stop opening trades for the rest of the
+        month once the account is down 6% from the start of the month."""
+        dd = self._drawdown("risk_day", time.strftime("%Y-%m-%d", time.gmtime()), equity)
         if dd >= self.r["max_daily_loss_pct"]:
             return f"وصلت لحد الخسارة اليومي ({dd:.1%})، التداول واقف لآخر اليوم"
+        mdd = self._drawdown("risk_month", time.strftime("%Y-%m", time.gmtime()), equity)
+        if mdd >= self.r.get("max_monthly_loss_pct", 1.0):
+            return f"قاعدة Elder للـ 6%: الحساب نازل {mdd:.1%} من أول الشهر، التداول واقف لآخر الشهر"
         return None
+
+    def losing_streak(self) -> int:
+        n = 0
+        try:
+            for t in storage.closed_trades(20, self.e.mode):
+                r = t.get("R")
+                if r is None:
+                    r = t.get("pnl")
+                if r is None:
+                    continue
+                if r < 0:
+                    n += 1
+                else:
+                    break
+        except Exception:
+            pass
+        return n
+
+    def risk_pct(self) -> tuple[float, str]:
+        """Risk per trade after Elder's 2% cap and the losing-streak cut."""
+        pct = min(self.r["risk_per_trade_pct"], self.r.get("max_risk_cap", 0.02))
+        streak = self.losing_streak()
+        if streak >= self.r.get("losing_streak", 99):
+            return pct * self.r.get("streak_risk_factor", 0.5), f"{streak} خسارات ورا بعض، المخاطرة اتقسمت نصين"
+        return pct, ""
 
     def can_open(self, symbol: str, side: str, positions: dict, manual: bool = False) -> str | None:
         if symbol in positions:
@@ -43,7 +74,7 @@ class RiskManager:
 
     def size(self, equity: float, entry: float, sl: float) -> tuple[float, int]:
         """Return (quantity in coins, leverage). Risk a fixed % of equity per trade."""
-        risk_usd = equity * self.r["risk_per_trade_pct"]
+        risk_usd = equity * self.risk_pct()[0]
         per_unit = abs(entry - sl)
         if per_unit <= 0 or equity <= 0:
             return 0.0, 1

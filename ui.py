@@ -13,6 +13,7 @@ import storage
 from copytrade import short_addr
 from engine import SOURCE_LABEL, AgentNotApproved, MainWalletKey, fmt_price, fmt_signal
 from exchange import ENV_LABEL, NEEDS_PASSWORD, SUPPORTED
+from knowledge import KNOWLEDGE
 from telegram_bot import keyboard
 
 log = logging.getLogger("ui")
@@ -38,6 +39,7 @@ SETTING_TYPES = {
     "execution.auto_trade": bool, "analysis.enabled": bool, "copy.enabled": bool,
     "copy.require_ta_confirmation": bool, "copy.close_with_leaders": bool,
     "universe.crypto_only": bool, "exchange.id": str,
+    "strategy.range_playbook": bool, "strategy.elder_veto": bool,
 }
 EVENT_LABEL = {"OPEN": "🟢 فتح", "TP": "🎯 هدف", "SL": "🛑 وقف", "CLOSED": "🔔 اتقفلت",
                "MANUAL": "✋ قفل يدوي", "LEADERS_EXIT": "🐋 قفل مع المحافظ", "BACKUP_SL": "⚠️ حماية"}
@@ -129,6 +131,8 @@ class UI:
             [("🔍 أفضل الفرص", "m:scan"), ("🧠 حلل عملة", "m:an")],
             [("🐋 نسخ المحافظ", "m:copy"), ("⚙️ الإعدادات", "m:set")],
             [("🔗 ربط المنصة", "m:con"), ("🧾 السجل", "m:hist")],
+            [("🏆 الأداء", "m:perf"), ("📚 المعرفة", "m:know")],
+            [("🧪 اختبار الاستراتيجية", "m:bt")],
             [("▶️ تشغيل التداول", "m:resume")] if self.e.paused() else [("⏸ إيقاف التداول", "m:pause")],
         ])
 
@@ -284,6 +288,8 @@ class UI:
              (mark(mx, 5, "5"), "s:risk.max_open_positions:5"), (mark(mx, 8, "8"), "s:risk.max_open_positions:8")],
             [(mark(ms, 60, "🎯 60"), "s:strategy.min_score:60"), (mark(ms, 70, "70"), "s:strategy.min_score:70"),
              (mark(ms, 80, "80"), "s:strategy.min_score:80")],
+            [(f"📦 تداول النطاق {check(s.get('range_playbook', True))}", "s:strategy.range_playbook:t"),
+             (f"🚦 قاعدة Elder {check(s.get('elder_veto', True))}", "s:strategy.elder_veto:t")],
             [(f"🪙 كريبتو بس (من غير أسهم) {check(cfg['universe'].get('crypto_only', True))}",
               "s:universe.crypto_only:t")],
             self.back(),
@@ -511,6 +517,18 @@ class UI:
                       f"رصيد USDT: {usdt:,.2f}\nالمفاتيح متخزنة مشفّرة في: {where}", keyboard(rows), m)
         self.spawn(job)
 
+    # ---------- knowledge / performance / strategy test ----------
+    def knowledge_view(self, mid=None):
+        self.show(KNOWLEDGE, keyboard([self.back()]), mid)
+
+    def performance_view(self, mid=None):
+        self.show(self.e.performance_text(), keyboard([[("🔄 تحديث", "m:perf")], self.back()]), mid)
+
+    def backtest_view(self, mid=None):
+        m = self.show("🧪 بختبر الإعدادات الحالية على آخر 120 يوم من البيانات الحقيقية… "
+                      "(ممكن ياخد دقيقتين)", None, mid)
+        self.spawn(lambda: self.show(self.e.quick_backtest(), keyboard([[("🔁 اختبر تاني", "m:bt")], self.back()]), m))
+
     # ---------- history ----------
     def history_view(self, mid=None):
         rows = storage.recent_trades(15)
@@ -521,8 +539,9 @@ class UI:
             for r in rows:
                 pnl = f" | {r['pnl']:+.2f}$" if r.get("pnl") is not None else ""
                 src = SOURCE_LABEL.get(r.get("source"), "")
+                rr = f" | {r['R']:+.2f}R" if r.get("R") is not None else ""
                 lines.append(f"{EVENT_LABEL.get(r['event'], r['event'])} {r['symbol'].split('/')[0]} "
-                             f"{r['side']} {src}{pnl} [{ENV_LABEL.get(r.get('mode'), r.get('mode'))}]")
+                             f"{r['side']} {src}{pnl}{rr} [{ENV_LABEL.get(r.get('mode'), r.get('mode'))}]")
             text = "\n".join(lines)
         self.show(text, keyboard([[("🔄 تحديث", "m:hist")], self.back()]), mid)
 
@@ -575,7 +594,8 @@ class UI:
         p = data.split(":")
         simple = {"m:home": self.home, "m:pos": self.positions_view, "m:scan": self.scan,
                   "m:an": self.ask_symbol, "m:copy": self.copy_view, "m:set": self.settings_view,
-                  "m:con": self.connect_view, "m:hist": self.history_view}
+                  "m:con": self.connect_view, "m:hist": self.history_view, "m:perf": self.performance_view,
+                  "m:know": self.knowledge_view, "m:bt": self.backtest_view}
         if data in simple:
             return simple[data](mid=mid)
         if data in ("m:pause", "m:resume"):

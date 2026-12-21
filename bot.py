@@ -46,6 +46,22 @@ def health_server():
     threading.Thread(target=HTTPServer(("0.0.0.0", port), H).serve_forever, daemon=True).start()
 
 
+def venue_check():
+    """One-time startup check that Hyperliquid market data works (logged only)."""
+    try:
+        import ccxt
+        from exchange import Market
+        m = Market("hyperliquid")
+        uni = m.universe(yaml.safe_load(open("config.yaml")))
+        btc = m.symbol_for_base("BTC")
+        h1, h4 = m.ohlcv(btc, "1h", 500), m.ohlcv(btc, "4h", 500)
+        log.info("hyperliquid check ok: ccxt %s, %d coins, BTC 1h=%d 4h=%d last=%s close=%.1f funding=%s",
+                 ccxt.__version__, len(uni), len(h1), len(h4), h1.index[-1], h1["close"].iloc[-1],
+                 m.funding_rate(btc))
+    except Exception as e:
+        log.warning("hyperliquid check failed: %s: %s", type(e).__name__, e)
+
+
 def copy_loop(engine: Engine):
     while True:
         try:
@@ -83,6 +99,7 @@ def main():
     ui = UI(engine, tg)
     tg.start()
     threading.Thread(target=copy_loop, args=(engine,), daemon=True).start()
+    threading.Thread(target=venue_check, daemon=True).start()
     time.sleep(3)
     ui.home(header="🤖 البوت اشتغل. كل التحكم من الزراير تحت 👇")
 

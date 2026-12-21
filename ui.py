@@ -8,9 +8,10 @@ import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import evm
 import storage
 from copytrade import short_addr
-from engine import SOURCE_LABEL, fmt_price, fmt_signal
+from engine import SOURCE_LABEL, AgentNotApproved, MainWalletKey, fmt_price, fmt_signal
 from exchange import ENV_LABEL, NEEDS_PASSWORD, SUPPORTED
 from telegram_bot import keyboard
 
@@ -27,13 +28,16 @@ KEY_HINTS = {
     ("bitget", "testnet"): "Bitget ← Demo trading ← API (هتحتاج Passphrase)",
     ("bitget", "live"): "Bitget ← الحساب ← API Management (هتحتاج Passphrase)",
 }
+HL_APP = {"live": "app.hyperliquid.xyz/API", "testnet": "app.hyperliquid-testnet.xyz/API"}
+NEVER_SEND = ("⚠️ عمري ما هطلب منك الكلمات السرية (Secret Recovery Phrase) ولا المفتاح الخاص "
+              "بمحفظة MetaMask. أي حد يطلبهم منك نصاب.")
 
 SETTING_TYPES = {
     "risk.risk_per_trade_pct": float, "risk.max_leverage": int, "risk.max_open_positions": int,
     "strategy.min_score": int, "copy.min_wallets_agree": int,
     "execution.auto_trade": bool, "analysis.enabled": bool, "copy.enabled": bool,
     "copy.require_ta_confirmation": bool, "copy.close_with_leaders": bool,
-    "universe.crypto_only": bool,
+    "universe.crypto_only": bool, "exchange.id": str,
 }
 EVENT_LABEL = {"OPEN": "🟢 فتح", "TP": "🎯 هدف", "SL": "🛑 وقف", "CLOSED": "🔔 اتقفلت",
                "MANUAL": "✋ قفل يدوي", "LEADERS_EXIT": "🐋 قفل مع المحافظ", "BACKUP_SL": "⚠️ حماية"}
@@ -100,7 +104,7 @@ class UI:
                 pos = e.broker.positions()
                 eq = e.broker.equity()
                 upnl = sum(p.get("upnl") or 0 for p in pos.values())
-                lines.append(f"الرصيد: {eq:,.2f} USDT | مفتوح: {upnl:+.2f}")
+                lines.append(f"الرصيد: {eq:,.2f} {e.quote} | مفتوح: {upnl:+.2f}")
                 lines.append(f"صفقات مفتوحة: {len(pos)}/{cfg['risk']['max_open_positions']}")
             except Exception as ex:
                 lines.append(f"⚠️ مش قادر أقرا الحساب: {type(ex).__name__}")
@@ -149,7 +153,7 @@ class UI:
             src = SOURCE_LABEL.get(p.get("source"), "✋ يدوي") if managed else "مش من البوت"
             lines.append(f"\n{i + 1}. {sym} {arrow} x{p.get('lev') or '-'}\n"
                          f"   دخول {fmt_price(p['entry'])} | الآن {fmt_price(p.get('price'))} | "
-                         f"{(p.get('upnl') or 0):+.2f} USDT\n"
+                         f"{(p.get('upnl') or 0):+.2f} {e.quote}\n"
                          f"   وقف {fmt_price(p.get('sl'))} | هدف {fmt_price(p.get('tp'))} | {src}")
             if managed and len(rows) < 8:
                 rows.append([(f"❌ اقفل {i + 1}. {sym.split('/')[0]}", f"p:c:{i}")])
@@ -258,12 +262,15 @@ class UI:
                  f"المخاطرة: {r['risk_per_trade_pct']:.1%} من الحساب في الصفقة | أقصى رافعة: {r['max_leverage']}x",
                  f"أقصى صفقات: {r['max_open_positions']} | قوة الإشارة المطلوبة: {s['min_score']}/100",
                  "",
+                 "المنصة النشطة: اللي البوت بيحلل ويتداول عليها دلوقتي.",
                  "🧪 ورقي: فلوس وهمية جوه البوت",
                  "🧪 تجريبي: حساب Demo على المنصة",
                  "💰 حقيقي: فلوسك الحقيقية"]
         m, rp = self.e.mode, r["risk_per_trade_pct"]
         lev, mx, ms = r["max_leverage"], r["max_open_positions"], s["min_score"]
+        venues = [v for v in SUPPORTED if v == ex_id or v in self.e.connected_venues()]
         kb = keyboard([
+            [(mark(ex_id, v, SUPPORTED[v]), f"s:exchange.id:{v}") for v in venues],
             [(mark(m, "paper", "🧪 ورقي"), "s:mode:paper"), (mark(m, "testnet", "🧪 تجريبي"), "s:mode:testnet"),
              (mark(m, "live", "💰 حقيقي"), "s:mode:live")],
             [(f"🤖 أوتوماتيك {check(cfg['execution']['auto_trade'])}", "s:execution.auto_trade:t"),
@@ -295,6 +302,12 @@ class UI:
         typ = SETTING_TYPES.get(path)
         if not typ:
             return
+        if path == "exchange.id":
+            if raw not in SUPPORTED:
+                return
+            if self.e.mode != "paper" and not self.e.account(self.e.mode, raw):
+                return self.show(f"❌ مفيش حساب {ENV_LABEL[self.e.mode]} على {SUPPORTED[raw]}. اربطه الأول "
+                                 "أو حوّل للورقي.", keyboard([[("🔗 ربط المنصة", "m:con")], [("🔙 رجوع", "m:set")]]), mid)
         value = (not bool(self._get(path))) if raw == "t" else typ(raw)
         self.e.set(path, value)
         (self.copy_view if path.startswith("copy.") else self.settings_view)(mid)
@@ -323,28 +336,100 @@ class UI:
 
     # ---------- exchange connection ----------
     def connect_view(self, mid=None):
-        lines = ["🔗 ربط المنصة"]
-        linked = []
-        for env in ("testnet", "live"):
-            a = self.e.account(env)
-            if a:
-                linked.append(env)
-            lines.append(f"الحساب ال{ENV_LABEL[env]}: " +
-                         (f"✅ {SUPPORTED.get(a['exchange'], a['exchange'])}" if a else "❌ مش مربوط"))
-        lines += ["", "اختار المنصة اللي عايز تربطها:"]
-        rows = [[("Binance", "c:x:binance"), ("Bybit", "c:x:bybit")],
-                [("OKX", "c:x:okx"), ("Bitget", "c:x:bitget")]]
+        active = self.e.cfg["exchange"]["id"]
+        linked = self.e.connected_venues()
+        lines = ["🔗 ربط المنصات", f"المنصة النشطة: {SUPPORTED.get(active, active)}", ""]
         if linked:
-            rows.append([(f"🗑 فصل ال{ENV_LABEL[env]}", f"c:d:{env}") for env in linked])
+            for v, envs in linked.items():
+                lines.append(f"✅ {SUPPORTED[v]}: " + " و ".join(ENV_LABEL[x] for x in envs))
+        else:
+            lines.append("مفيش حسابات مربوطة لسه.")
+        lines += ["", "اختار اللي عايز تربطه:"]
+        rows = [[("Binance", "c:x:binance"), ("Bybit", "c:x:bybit")],
+                [("OKX", "c:x:okx"), ("Bitget", "c:x:bitget")],
+                [("🦊 Hyperliquid (MetaMask)", "c:x:hyperliquid")]]
+        dels = [(f"🗑 {SUPPORTED[v]} {ENV_LABEL[x]}", f"c:d:{v}:{x}") for v, envs in linked.items() for x in envs]
+        for i in range(0, len(dels), 2):
+            rows.append(dels[i:i + 2])
         rows.append(self.back())
         self.show("\n".join(lines), keyboard(rows), mid)
 
     def choose_env(self, ex: str, mid):
-        self.show(f"نوع الحساب على {SUPPORTED[ex]}؟\n"
-                  "🧪 تجريبي: فلوس وهمية على المنصة (Demo)، ابدأ بيه\n"
-                  "💰 حقيقي: فلوسك الحقيقية",
-                  keyboard([[("🧪 تجريبي", f"c:e:{ex}:testnet"), ("💰 حقيقي", f"c:e:{ex}:live")],
-                            [("🔙 رجوع", "m:con")]]), mid)
+        if ex == "hyperliquid":
+            text = ("🦊 Hyperliquid منصة عقود آجلة على البلوكتشين. فلوسك بتفضل في محفظتك MetaMask، "
+                    "والبوت بيتداول من خلال API Wallet إنت بتوافق عليها من MetaMask. "
+                    "الـ API Wallet تقدر تفتح وتقفل صفقات بس، ومتقدرش تسحب فلوس.\n\n"
+                    "🧪 تجريبي: Hyperliquid Testnet\n💰 حقيقي: فلوسك الحقيقية")
+        else:
+            text = (f"نوع الحساب على {SUPPORTED[ex]}؟\n"
+                    "🧪 تجريبي: فلوس وهمية على المنصة (Demo)، ابدأ بيه\n"
+                    "💰 حقيقي: فلوسك الحقيقية")
+        self.show(text, keyboard([[("🧪 تجريبي", f"c:e:{ex}:testnet"), ("💰 حقيقي", f"c:e:{ex}:live")],
+                                  [("🔙 رجوع", "m:con")]]), mid)
+
+    # ---------- Hyperliquid (MetaMask) ----------
+    def start_hyperliquid(self, env: str, mid):
+        key = evm.new_private_key()
+        addr = evm.private_key_to_address(key)
+        self.state = {"name": "hl", "env": env, "agent_key": key, "agent": addr,
+                      "expires": time.time() + 1800}
+        self.show(f"🦊 ربط Hyperliquid (ال{ENV_LABEL[env]}) بمحفظة MetaMask\n\n"
+                  "عملتلك API Wallet جديدة. مفتاحها السري فاضل عندي، وإنت هتوافق عليها بس من MetaMask:\n\n"
+                  "1. افتح تطبيق MetaMask ← Browser، وادخل على:\n"
+                  f"<code>{HL_APP[env]}</code>\n"
+                  "2. دوس Connect واختار MetaMask. ولو لسه، اعمل Deposit لـ USDC.\n"
+                  "3. في صفحة API اكتب اسم (مثلًا TradeBot)، وفي خانة العنوان الصق ده بدل ما تدوس Generate:\n"
+                  f"<code>{addr}</code>\n"
+                  "4. دوس Authorize API Wallet، واختار المدة MAX، ووقّع من MetaMask.\n"
+                  "5. ارجع هنا ودوس ✅ عملت Authorize.\n\n"
+                  + html.escape(NEVER_SEND),
+                  keyboard([[("✅ عملت Authorize", f"h:chk:{env}")],
+                            [("Hyperliquid عملّي المفتاح بنفسه", f"h:own:{env}")],
+                            [("إلغاء", "x:cancel")]]), mid, html_mode=True)
+
+    def ask_hl_key(self, env: str, mid):
+        self.state = {"name": "hl_key", "env": env, "expires": time.time() + 900}
+        self.show("تمام. لو Hyperliquid عملّك الـ API Wallet بزرار Generate، هيكون ورّاك الـ Private Key "
+                  "بتاعها (بيبدأ بـ 0x وطوله 66 حرف).\n"
+                  "ابعتهولي هنا، وهمسح رسالتك فورًا.\n\n"
+                  "❗ ابعت مفتاح الـ API Wallet بس، مش مفتاح محفظة MetaMask نفسها.\n" + NEVER_SEND,
+                  keyboard([[("إلغاء", "x:cancel")]]), mid)
+
+    def finish_hyperliquid(self, env: str, agent_key: str, m, keep_state: bool):
+        def job():
+            try:
+                usdc, where, master = self.e.connect_hyperliquid(env, agent_key)
+            except MainWalletKey:
+                self.state = None
+                return self.show("🚨 ده المفتاح الخاص بمحفظتك الأساسية، مش مفتاح API Wallet!\n"
+                                 "ماخزنتهوش ومسحت الرسالة. المفتاح ده بيدّي أي حد يشوفه تحكم كامل في فلوسك، "
+                                 "فلو كنت بعته أو لصقته في أي مكان تاني، انقل فلوسك لمحفظة جديدة.\n\n"
+                                 "ارجع لـ 🔗 ربط المنصة واعمل API Wallet.",
+                                 keyboard([[("🔗 ربط المنصة", "m:con")], self.back()]), m)
+            except AgentNotApproved:
+                if keep_state:
+                    return self.show("⏳ لسه مش لاقي موافقة على الـ API Wallet دي من أي محفظة.\n"
+                                     "اتأكد إنك لصقت العنوان صح، ودوست Authorize، ووقّعت من MetaMask، "
+                                     "وبعدين دوس ✅ تاني.",
+                                     keyboard([[("✅ عملت Authorize", f"h:chk:{env}")],
+                                               [("إلغاء", "x:cancel")]]), m)
+                return self.show("❌ الـ API Wallet دي مش متوافق عليها من أي محفظة على Hyperliquid.",
+                                 keyboard([[("🔗 ربط المنصة", "m:con")], self.back()]), m)
+            except Exception as err:
+                return self.show(f"❌ حصل خطأ: {type(err).__name__}: {str(err)[:150]}",
+                                 keyboard([[("🔗 ربط المنصة", "m:con")], self.back()]), m)
+            self.state = None
+            rows = []
+            if self.e.cfg["exchange"]["id"] != "hyperliquid":
+                rows.append([("خلّي Hyperliquid المنصة النشطة", "s:exchange.id:hyperliquid")])
+            if self.e.mode != env:
+                rows.append([(f"🔀 حوّل لل{ENV_LABEL[env]}", f"s:mode:{env}")])
+            rows.append(self.back())
+            self.show(f"✅ اتربط Hyperliquid ال{ENV_LABEL[env]}.\n"
+                      f"محفظة MetaMask: {short_addr(master)}\n"
+                      f"رصيد USDC: {usdc:,.2f}\n"
+                      f"مفتاح الـ API Wallet متخزن مشفّر في: {where}", keyboard(rows), m)
+        self.spawn(job)
 
     def start_keys(self, ex: str, env: str, mid):
         self.state = {"name": "keys", "step": "key", "exchange": ex, "env": env, "data": {},
@@ -447,7 +532,22 @@ class UI:
         st = self.state
         if st and time.time() > st.get("expires", 0):
             self.state = st = None
+        if evm.looks_like_seed_phrase(text) or (evm.is_private_key(text) and not (
+                st and st["name"] in ("keys", "hl_key"))):
+            self.tg.delete(msg["chat"]["id"], msg["message_id"])
+            return self.tg.send("🚨 مسحت رسالتك لأنها شكلها كلمات سرية أو مفتاح خاص لمحفظة.\n"
+                                "متبعتش الحاجات دي لأي حد ولا لأي بوت. ولو كانت بتاعة محفظة فيها فلوس "
+                                "وحد ممكن يكون شافها، انقل فلوسك لمحفظة جديدة.")
         if st and text and not text.startswith("/"):
+            if st["name"] == "hl_key":
+                self.tg.delete(msg["chat"]["id"], msg["message_id"])
+                if not evm.is_private_key(text):
+                    return self.tg.send("❌ ده مش شكل مفتاح (لازم 64 حرف hex، ممكن يبدأ بـ 0x).",
+                                        keyboard([[("إلغاء", "x:cancel")]]))
+                env = st["env"]
+                self.state = None
+                m = self.tg.send("⏳ بتأكد من المفتاح مع Hyperliquid…")
+                return self.finish_hyperliquid(env, text, m, keep_state=False)
             if st["name"] == "keys":
                 return self.on_keys_input(msg)
             if st["name"] == "symbol":
@@ -490,15 +590,28 @@ class UI:
             if p[1] == "x" and p[2] in SUPPORTED:
                 return self.choose_env(p[2], mid)
             if p[1] in ("e", "h") and len(p) == 4 and p[2] in SUPPORTED and p[3] in ("testnet", "live"):
+                if p[2] == "hyperliquid":
+                    return self.start_hyperliquid(p[3], mid)
                 if p[1] == "e" and p[2] == "binance" and p[3] == "live":
                     return self.start_ed25519(p[2], p[3], mid)
                 return self.start_keys(p[2], p[3], mid)
-            if p[1] == "d" and p[2] in ("testnet", "live"):
-                return self.show(f"متأكد تفصل الحساب ال{ENV_LABEL[p[2]]}؟ المفاتيح هتتمسح من التخزين.",
-                                 keyboard([[("✅ أيوه افصل", f"c:dy:{p[2]}")], [("🔙 رجوع", "m:con")]]), mid)
-            if p[1] == "dy" and p[2] in ("testnet", "live"):
-                self.e.disconnect_account(p[2])
+            if p[1] in ("d", "dy") and len(p) == 4 and p[2] in SUPPORTED and p[3] in ("testnet", "live"):
+                v, env = p[2], p[3]
+                if p[1] == "d":
+                    return self.show(f"متأكد تفصل {SUPPORTED[v]} ال{ENV_LABEL[env]}؟ المفاتيح هتتمسح من التخزين.",
+                                     keyboard([[("✅ أيوه افصل", f"c:dy:{v}:{env}")], [("🔙 رجوع", "m:con")]]), mid)
+                self.e.disconnect_account(env, v)
                 return self.connect_view(mid)
+        if p[0] == "h" and len(p) == 3 and p[2] in ("testnet", "live"):
+            if p[1] == "own":
+                return self.ask_hl_key(p[2], mid)
+            if p[1] == "chk":
+                st = self.state
+                if not st or st.get("name") != "hl" or st["env"] != p[2]:
+                    return self.show("⌛ العملية دي انتهت. ابدأ من جديد من 🔗 ربط المنصة.",
+                                     keyboard([[("🔗 ربط المنصة", "m:con")]]), mid)
+                m = self.show("⏳ بدوّر على الموافقة على Hyperliquid…", None, mid)
+                return self.finish_hyperliquid(p[2], st["agent_key"], m, keep_state=True)
         if p[0] == "p":
             if p[1] in ("c", "cy"):
                 i = int(p[2])

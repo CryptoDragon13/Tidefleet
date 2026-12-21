@@ -25,9 +25,14 @@ def _fernet():
     return Fernet(base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()))
 
 
+def _name(env: str, venue: str) -> str:
+    return f"{PREFIX}{venue}_{env}"
+
+
 def save_account(env: str, creds: dict) -> str:
-    """Store {exchange, key, secret, password}. Returns where it was stored."""
-    name = PREFIX + env
+    """Store an account ({exchange, ...keys}) per venue and environment.
+    Returns where it was stored."""
+    name = _name(env, creds["exchange"])
     text = json.dumps(creds)
     if storage.DB:
         try:
@@ -37,7 +42,7 @@ def save_account(env: str, creds: dict) -> str:
                     db.execute("SELECT vault.update_secret(%s, %s)", (row[0], text))
                 else:
                     db.execute("SELECT vault.create_secret(%s, %s, %s)",
-                               (text, name, "Trading bot exchange API key"))
+                               (text, name, "Trading bot exchange account"))
             storage.delete("secret:" + name)
             return "Supabase Vault"
         except Exception as e:
@@ -50,8 +55,7 @@ def save_account(env: str, creds: dict) -> str:
                        "ومفيش ENCRYPTION_KEY في Railway Variables")
 
 
-def load_account(env: str) -> dict | None:
-    name = PREFIX + env
+def _load(name: str) -> dict | None:
     if storage.DB:
         try:
             with storage.connect() as db:
@@ -67,19 +71,32 @@ def load_account(env: str) -> dict | None:
         try:
             return json.loads(f.decrypt(blob.encode()))
         except Exception:
-            log.warning("could not decrypt stored account %s (ENCRYPTION_KEY changed?)", env)
+            log.warning("could not decrypt stored account %s (ENCRYPTION_KEY changed?)", name)
     return None
 
 
-def delete_account(env: str):
-    name = PREFIX + env
-    if storage.DB:
-        try:
-            with storage.connect() as db:
-                db.execute("DELETE FROM vault.secrets WHERE name=%s", (name,))
-        except Exception as e:
-            log.warning("vault delete failed: %s", type(e).__name__)
-    storage.delete("secret:" + name)
+def load_account(env: str, venue: str) -> dict | None:
+    acct = _load(_name(env, venue))
+    if acct is None:                     # older single-account format
+        legacy = _load(PREFIX + env)
+        if legacy and legacy.get("exchange") == venue:
+            acct = legacy
+    return acct
+
+
+def delete_account(env: str, venue: str):
+    names = [_name(env, venue)]
+    legacy = _load(PREFIX + env)
+    if legacy and legacy.get("exchange") == venue:
+        names.append(PREFIX + env)
+    for name in names:
+        if storage.DB:
+            try:
+                with storage.connect() as db:
+                    db.execute("DELETE FROM vault.secrets WHERE name=%s", (name,))
+            except Exception as e:
+                log.warning("vault delete failed: %s", type(e).__name__)
+        storage.delete("secret:" + name)
 
 
 def env_account(exchange_id: str) -> dict | None:

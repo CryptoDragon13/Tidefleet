@@ -18,8 +18,11 @@ try:
 except ImportError:  # pragma: no cover
     ccxt = None
 
-SUPPORTED = {"binance": "Binance", "bybit": "Bybit", "okx": "OKX", "bitget": "Bitget"}
+SUPPORTED = {"binance": "Binance", "bybit": "Bybit", "okx": "OKX", "bitget": "Bitget",
+             "hyperliquid": "Hyperliquid"}
 NEEDS_PASSWORD = {"okx", "bitget"}
+QUOTE = {"hyperliquid": "USDC"}          # settlement currency per venue (default USDT)
+NEEDS_PRICE = {"hyperliquid"}            # market orders need a reference price (slippage cap)
 TRADFI_TYPES = {"EQUITY", "COMMODITY", "INDEX", "PREMARKET", "FX", "FOREX", "ETF", "BOND", "STOCK"}
 ENV_LABEL = {"paper": "ورقي", "testnet": "تجريبي", "live": "حقيقي"}
 
@@ -28,7 +31,11 @@ def make_ccxt(exchange_id: str, creds: dict | None = None, env: str = "live"):
     if ccxt is None:
         raise RuntimeError("ccxt is not installed")
     opts = {"enableRateLimit": True, "options": {"defaultType": "swap"}}
-    if creds:
+    if creds and exchange_id == "hyperliquid":
+        # API (agent) wallet signs; account data is read from the MetaMask (master) address
+        opts["walletAddress"] = creds["wallet"]
+        opts["privateKey"] = creds["agent_key"]
+    elif creds:
         opts["apiKey"] = creds["key"]
         opts["secret"] = creds["secret"]
         if creds.get("password"):
@@ -54,6 +61,7 @@ def is_tradfi(market: dict) -> bool:
 class Market:
     def __init__(self, exchange_id: str):
         self.id = exchange_id
+        self.quote = QUOTE.get(exchange_id, "USDT")
         self.ex = make_ccxt(exchange_id)
         self.ex.load_markets()
         self._uni_log = None
@@ -61,14 +69,15 @@ class Market:
     def base(self, symbol: str) -> str:
         return symbol.split("/")[0]
 
-    def symbol_for_base(self, base: str, quote: str = "USDT") -> str | None:
+    def symbol_for_base(self, base: str, quote: str | None = None) -> str | None:
+        quote = quote or self.quote
         sym = f"{base}/{quote}:{quote}"
         m = self.ex.markets.get(sym)
         return sym if m and m.get("active", True) is not False else None
 
     def universe(self, cfg: dict) -> list[str]:
         u = cfg["universe"]
-        quote = u["quote"]
+        quote = self.quote
         black = set(u["blacklist"]) | set(u.get("exclude_bases") or [])
         syms, tradfi = [], []
         for m in self.ex.markets.values():
@@ -76,6 +85,8 @@ class Market:
                 continue
             if m.get("active") is False or m.get("base") in black:
                 continue
+            if ":" in str(m.get("id")) or (m.get("info") or {}).get("dex"):
+                continue                       # Hyperliquid builder-deployed (HIP-3) markets
             if u.get("crypto_only", True) and is_tradfi(m):
                 tradfi.append(m["base"])
                 continue
@@ -91,7 +102,11 @@ class Market:
         return out
 
     def ohlcv(self, symbol: str, tf: str, limit: int = 500) -> pd.DataFrame:
-        rows = self.ex.fetch_ohlcv(symbol, tf, limit=limit)
+        if self.id == "hyperliquid":       # needs an explicit start time for the latest candles
+            since = self.ex.milliseconds() - (limit + 1) * self.ex.parse_timeframe(tf) * 1000
+            rows = self.ex.fetch_ohlcv(symbol, tf, since=since, limit=limit + 1)
+        else:
+            rows = self.ex.fetch_ohlcv(symbol, tf, limit=limit)
         df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
         df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
         df = df.set_index("ts")
@@ -104,7 +119,10 @@ class Market:
         try:
             return float(self.ex.fetch_funding_rate(symbol).get("fundingRate"))
         except Exception:
-            return None
+            try:
+                return float(self.ex.fetch_funding_rates([symbol])[symbol].get("fundingRate"))
+            except Exception:
+                return None
 
     def oi_change(self, symbol: str, hours: int = 8) -> float | None:
         try:
@@ -135,6 +153,10 @@ class PaperBroker:
     """Simulated account using real prices."""
     KEY = "paper_account"
     env = "paper"
+
+    @property
+    def quote(self):
+        return self.m.quote
 
     def __init__(self, engine, market: Market):
         self.e, self.m = engine, market
@@ -205,10 +227,10 @@ class PaperBroker:
             long = p["side"] == "long"
             if (long and px <= p["sl"]) or (not long and px >= p["sl"]):
                 pnl = self.close(sym, "SL", price=px)        # filled at the worse real price
-                msgs.append(f"🛑 [ورقي] وقف خسارة {sym} | {pnl:+.2f} USDT")
+                msgs.append(f"🛑 [ورقي] وقف خسارة {sym} | {pnl:+.2f} {self.quote}")
             elif (long and px >= p["tp"]) or (not long and px <= p["tp"]):
                 pnl = self.close(sym, "TP", price=p["tp"])
-                msgs.append(f"🎯 [ورقي] الهدف اتحقق {sym} | {pnl:+.2f} USDT")
+                msgs.append(f"🎯 [ورقي] الهدف اتحقق {sym} | {pnl:+.2f} {self.quote}")
         return msgs
 
 
@@ -217,7 +239,9 @@ class LiveBroker:
 
     def __init__(self, engine, market: Market, env: str, creds: dict):
         self.e, self.m, self.env = engine, market, env
-        self.ex = make_ccxt(creds["exchange"], creds, env)
+        self.xid = creds["exchange"]
+        self.quote = QUOTE.get(self.xid, "USDT")
+        self.ex = make_ccxt(self.xid, creds, env)
         self.ex.load_markets()
         self.key = f"live_meta:{env}"
         self.meta = storage.get(self.key) or {}
@@ -235,7 +259,7 @@ class LiveBroker:
 
     def equity(self) -> float:
         bal = self.ex.fetch_balance()
-        return float((bal.get("total") or {}).get(self.e.cfg["universe"]["quote"]) or 0)
+        return float((bal.get("total") or {}).get(self.quote) or 0)
 
     def _exchange_positions(self) -> dict:
         out = {}
@@ -268,11 +292,33 @@ class LiveBroker:
                                 {"symbol": self.ex.market(sym)["id"]})
             except Exception as e:
                 log.debug("cancel algo orders %s: %s", sym, e)
+        has = getattr(self.ex, "has", None) or {"cancelAllOrders": True}
+        if not has.get("cancelAllOrders"):                   # e.g. Hyperliquid
+            try:
+                ids = [o["id"] for o in self.ex.fetch_open_orders(sym)]
+                if ids:
+                    self.ex.cancel_orders(ids, sym)
+            except Exception as e:
+                log.warning("cancel orders %s: %s", sym, e)
+            return
         for params in ({}, {"trigger": True}, {"stop": True}):
             try:
                 self.ex.cancel_all_orders(sym, params)
             except Exception:
                 pass
+
+    def _set_leverage(self, sym, lev):
+        mm = self.e.cfg["risk"].get("margin_mode", "isolated")
+        if self.xid == "hyperliquid":
+            calls = [(self.ex.set_margin_mode, (mm, sym, {"leverage": lev})),
+                     (self.ex.set_leverage, (lev, sym, {"marginMode": mm}))]
+        else:
+            calls = [(self.ex.set_margin_mode, (mm, sym)), (self.ex.set_leverage, (lev, sym))]
+        for fn, args in calls:
+            try:
+                fn(*args)
+            except Exception as e:
+                log.info("%s %s: %s", fn.__name__, sym, type(e).__name__)
 
     def _binance_protect(self, sym, close_o, kind, trigger):
         """Binance USDⓈ-M moved STOP_MARKET / TAKE_PROFIT_MARKET to POST /fapi/v1/algoOrder.
@@ -284,6 +330,12 @@ class LiveBroker:
             "closePosition": "true", "workingType": "MARK_PRICE"})
 
     def _protect(self, sym, close_o, amount, sl_p, tp_p):
+        if self.xid == "hyperliquid":     # trigger market orders; price = slippage reference
+            self.ex.create_order(sym, "market", close_o, amount, sl_p,
+                                 {"stopLossPrice": sl_p, "reduceOnly": True})
+            self.ex.create_order(sym, "market", close_o, amount, tp_p,
+                                 {"takeProfitPrice": tp_p, "reduceOnly": True})
+            return
         if self.ex.id == "binance":
             try:
                 self._binance_protect(sym, close_o, "STOP_MARKET", sl_p)
@@ -308,29 +360,30 @@ class LiveBroker:
         if amount <= 0 or (min_amt and amount < min_amt):
             raise RuntimeError("الكمية أصغر من الحد الأدنى للمنصة (زوّد الرصيد أو نسبة المخاطرة)")
         px = self.m.last_prices([sym]).get(sym) or 0
+        if self.xid in NEEDS_PRICE and not px:
+            raise RuntimeError("مش قادر أجيب السعر الحالي")
         min_cost = (limits.get("cost") or {}).get("min")
         if min_cost and px and amount * cs * px < min_cost:
             raise RuntimeError(f"قيمة الصفقة أقل من الحد الأدنى للمنصة ({min_cost} USDT)")
-        try:
-            self.ex.set_margin_mode(self.e.cfg["risk"].get("margin_mode", "isolated"), sym)
-        except Exception:
-            pass
-        try:
-            self.ex.set_leverage(lev, sym)
-        except Exception as e:
-            log.warning("set_leverage %s: %s", sym, type(e).__name__)
+        self._set_leverage(sym, lev)
         sl_p = float(self.ex.price_to_precision(sym, sl))
         tp_p = float(self.ex.price_to_precision(sym, tp))
         side_o = "buy" if side == "long" else "sell"
         close_o = "sell" if side == "long" else "buy"
-        order = self.ex.create_order(sym, "market", side_o, amount)
+        order = self.ex.create_order(sym, "market", side_o, amount, px if self.xid in NEEDS_PRICE else None)
         try:   # stop loss and take profit live ON the exchange
             self._protect(sym, close_o, amount, sl_p, tp_p)
+            if self.xid == "hyperliquid":
+                time.sleep(1)
+                if sym not in self._exchange_positions():
+                    raise RuntimeError("الصفقة اختفت بعد حط الوقف")
         except Exception as e:
             log.error("SL/TP failed for %s: %s", sym, type(e).__name__)
             try:
                 self._cancel_all(sym)
-                self.ex.create_order(sym, "market", close_o, amount, None, {"reduceOnly": True})
+                if sym in self._exchange_positions():
+                    self.ex.create_order(sym, "market", close_o, amount,
+                                         self._ref_price(sym), {"reduceOnly": True})
             except Exception as e2:
                 log.critical("could not close unprotected position %s: %s", sym, e2)
                 raise RuntimeError(f"⚠️ الصفقة اتفتحت ووقف الخسارة ماتحطش ومقدرتش أقفلها! "
@@ -343,6 +396,9 @@ class LiveBroker:
         self._save()
         return fill
 
+    def _ref_price(self, sym):
+        return (self.m.last_prices([sym]).get(sym) or None) if self.xid in NEEDS_PRICE else None
+
     def close(self, sym, reason="MANUAL", price=None) -> float | None:
         pos = self._exchange_positions().get(sym)
         self._cancel_all(sym)
@@ -350,8 +406,8 @@ class LiveBroker:
         if pos:
             side_o = "sell" if pos.get("side") == "long" else "buy"
             pnl = float(pos.get("unrealizedPnl") or 0)
-            self.ex.create_order(sym, "market", side_o, float(pos["contracts"]), None,
-                                 {"reduceOnly": True})
+            self.ex.create_order(sym, "market", side_o, float(pos["contracts"]),
+                                 self._ref_price(sym), {"reduceOnly": True})
         meta = self.meta.pop(sym, None) or {}
         self._save()
         storage.log_trade(self.env, sym, meta.get("side") or (pos or {}).get("side", "?"), reason,

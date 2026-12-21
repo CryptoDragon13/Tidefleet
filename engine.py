@@ -9,6 +9,9 @@ import os
 import threading
 import time
 
+import requests
+
+import evm
 import storage
 import secrets_store
 from copytrade import CopyTrader, base_to_hl_coin, hl_coin_to_base, short_addr
@@ -19,6 +22,16 @@ from strategy import FACTORS, make_signal, score_frame, trend_flags
 
 log = logging.getLogger("engine")
 LIVE_CONFIRM = "I_UNDERSTAND_THE_RISK"
+HL_INFO = "https://api.hyperliquid.xyz/info"
+HL_INFO_TESTNET = "https://api.hyperliquid-testnet.xyz/info"
+
+
+class MainWalletKey(Exception):
+    """Someone sent the MetaMask (master) private key instead of an API wallet key."""
+
+
+class AgentNotApproved(Exception):
+    """The API wallet has not been authorized by a MetaMask wallet on Hyperliquid yet."""
 SOURCE_LABEL = {"analysis": "📐 تحليل", "copy": "🐋 نسخ", "manual": "✋ يدوي"}
 
 
@@ -52,6 +65,7 @@ class Engine:
         self.broker = None
         self._btc = None
         self._copy_skip: dict = {}
+        self._acct_cache: dict = {}
         self._cfg = self.build_cfg()
         self.risk = RiskManager(self)
         self.copy = CopyTrader(self)
@@ -92,6 +106,13 @@ class Engine:
         if path in ("mode", "exchange.id"):
             self.connect()
 
+    @property
+    def quote(self) -> str:
+        """Account currency: USDC on Hyperliquid, USDT elsewhere (paper follows the venue)."""
+        if self.broker is not None and getattr(self.broker, "quote", None):
+            return self.broker.quote
+        return self.market.quote if self.market else "USDT"
+
     def paused(self) -> bool:
         return bool(storage.get("paused", False))
 
@@ -102,16 +123,37 @@ class Engine:
         return os.getenv("BOT_LIVE_CONFIRM") == LIVE_CONFIRM
 
     # ---------------- connection ----------------
-    def account(self, env: str) -> dict | None:
-        return secrets_store.load_account(env) or (
-            secrets_store.env_account(self._cfg["exchange"]["id"]) if env != "paper" else None)
+    def account(self, env: str, venue: str | None = None) -> dict | None:
+        """Connected account for (env, venue). Cached 60s to keep the buttons fast."""
+        if env == "paper":
+            return None
+        venue = venue or self._cfg["exchange"]["id"]
+        key = (env, venue)
+        hit = self._acct_cache.get(key)
+        if hit and time.time() - hit[0] < 60:
+            return hit[1]
+        acct = secrets_store.load_account(env, venue)
+        if acct is None:
+            env_acct = secrets_store.env_account(venue)
+            acct = env_acct if venue == self._cfg["exchange"]["id"] and env_acct else None
+        self._acct_cache[key] = (time.time(), acct)
+        return acct
+
+    def connected_venues(self) -> dict:
+        """{venue: [envs]} for every connected account."""
+        out = {}
+        for v in SUPPORTED:
+            envs = [env for env in ("testnet", "live") if self.account(env, v)]
+            if envs:
+                out[v] = envs
+        return out
 
     def connect(self) -> bool:
         with self.lock:
             mode = self._cfg["mode"]
+            ex_id = self._cfg["exchange"]["id"]
             try:
-                acct = self.account(mode) if mode != "paper" else None
-                ex_id = (acct or {}).get("exchange") or self._cfg["exchange"]["id"]
+                acct = self.account(mode, ex_id) if mode != "paper" else None
                 if self.market is None or self.market.id != ex_id:
                     self.market = Market(ex_id)
                     self._btc = None
@@ -119,7 +161,8 @@ class Engine:
                     self.broker = PaperBroker(self, self.market)
                 else:
                     if not acct:
-                        raise RuntimeError(f"مفيش حساب {ENV_LABEL[mode]} مربوط، اربطه من زرار 🔗 ربط المنصة")
+                        raise RuntimeError(f"مفيش حساب {ENV_LABEL[mode]} مربوط على {SUPPORTED.get(ex_id, ex_id)}، "
+                                           "اربطه من زرار 🔗 ربط المنصة")
                     if mode == "live" and not self.live_allowed():
                         raise RuntimeError("الوضع الحقيقي مقفول: ضيف BOT_LIVE_CONFIRM في Railway Variables")
                     self.broker = LiveBroker(self, self.market, mode, acct)
@@ -130,6 +173,18 @@ class Engine:
                 self.status["error"] = f"{type(e).__name__}: {e}"[:300]
                 log.error("connect failed: %s", self.status["error"])
                 return False
+
+    def _after_connect(self, venue: str, env: str) -> bool:
+        """Make the new account active unless another venue already has one for this env.
+        Returns True if the active venue changed."""
+        self._acct_cache.clear()
+        active = self._cfg["exchange"]["id"]
+        if active != venue and not self.account(env, active):
+            self.set("exchange.id", venue)
+            return True
+        if active == venue and self.mode == env:
+            self.connect()
+        return False
 
     def connect_account(self, exchange_id: str, env: str, key: str, secret: str,
                         password: str | None = None) -> tuple[float, str]:
@@ -144,15 +199,39 @@ class Engine:
         bal = ex.fetch_balance()
         usdt = float((bal.get("total") or {}).get("USDT") or 0)
         where = secrets_store.save_account(env, creds)
-        if self._cfg["exchange"]["id"] != exchange_id:
-            self.set("exchange.id", exchange_id)
-        elif self.mode == env:
-            self.connect()
+        self._after_connect(exchange_id, env)
         return usdt, where
 
-    def disconnect_account(self, env: str):
-        secrets_store.delete_account(env)
-        if self.mode == env:
+    def connect_hyperliquid(self, env: str, agent_key: str) -> tuple[float, str, str]:
+        """Hyperliquid API wallet: find the MetaMask wallet that approved it, check the
+        balance, store it encrypted. Returns (USDC balance, storage, MetaMask address)."""
+        agent_key = agent_key.strip()
+        if not agent_key.startswith("0x"):
+            agent_key = "0x" + agent_key
+        agent = evm.private_key_to_address(agent_key)
+        url = HL_INFO_TESTNET if env == "testnet" else HL_INFO
+        r = requests.post(url, json={"type": "userRole", "user": agent.lower()}, timeout=15)
+        r.raise_for_status()
+        role = r.json() or {}
+        if role.get("role") == "user":
+            raise MainWalletKey()
+        if role.get("role") != "agent":
+            raise AgentNotApproved()
+        master = (role.get("data") or {}).get("user")
+        creds = {"exchange": "hyperliquid", "wallet": master, "agent_key": agent_key,
+                 "agent_address": agent}
+        ex = make_ccxt("hyperliquid", creds, env)
+        ex.load_markets()
+        bal = ex.fetch_balance()
+        usdc = float((bal.get("total") or {}).get("USDC") or 0)
+        where = secrets_store.save_account(env, creds)
+        self._after_connect("hyperliquid", env)
+        return usdc, where, master
+
+    def disconnect_account(self, env: str, venue: str):
+        secrets_store.delete_account(env, venue)
+        self._acct_cache.clear()
+        if self.mode == env and self._cfg["exchange"]["id"] == venue:
             self.set("mode", "paper")
 
     # ---------------- analysis ----------------
@@ -220,7 +299,7 @@ class Engine:
         t = text.strip().upper().replace(" ", "")
         for junk in (":USDT", "/USDT", "USDT", "/", "-PERP", "PERP"):
             t = t.replace(junk, "")
-        for base in (t, "1000" + t, t.replace("1000", "", 1), hl_coin_to_base(text.strip())):
+        for base in (t, "1000" + t, "k" + t, t.replace("1000", "", 1), hl_coin_to_base(text.strip())):
             if base:
                 sym = self.market.symbol_for_base(base)
                 if sym:
@@ -342,7 +421,7 @@ class Engine:
                 pnl = self.broker.close(sym, reason)
             except Exception as e:
                 return f"❌ فشل قفل {sym}: {e}"
-        return f"✅ قفلت {sym}" + (f" | {pnl:+.2f} USDT" if pnl is not None else "")
+        return f"✅ قفلت {sym}" + (f" | {pnl:+.2f} {self.quote}" if pnl is not None else "")
 
     def close_all(self) -> str:
         if self.broker is None:
@@ -417,7 +496,8 @@ class Engine:
             opp = self.copy.holders(ev["coin"], other)
             if len(holders) < c["min_wallets_agree"] or len(opp) >= len(holders):
                 continue
-            sym = self.market.symbol_for_base(hl_coin_to_base(ev["coin"]))
+            sym = (self.market.symbol_for_base(hl_coin_to_base(ev["coin"]))
+                   or self.market.symbol_for_base(ev["coin"]))
             if not sym or sym in positions:
                 continue
             note = f"({len(holders)} محافظ من الأكثر ربحًا فتحوا {'لونج' if side == 'long' else 'شورت'})"

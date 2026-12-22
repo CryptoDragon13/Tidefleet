@@ -13,6 +13,7 @@
   wrong transaction coming back from the API.
 """
 import logging
+import pump_risk as risk
 import threading
 import time
 from collections import deque
@@ -34,7 +35,7 @@ DEX_PROFILES = "https://api.dexscreener.com/token-profiles/latest/v1"
 ST_LEADERBOARD = "https://data.solanatracker.io/v2/pnl/leaderboard/top"
 VENUE, ST_VENUE, RPC_VENUE = "pumpfun", "solanatracker", "solrpc"
 L = solana.LAMPORTS
-EXIT_LABEL = {"TP": "🎯 هدف", "SL": "🛑 وقف", "LEADER": "🐋 المحفظة باعت", "TIME": "⏰ خلص الوقت",
+EXIT_LABEL = {"PARTIAL": "جني نصف الكمية", "TRAIL": "وقف متحرك", "TP": "🎯 هدف", "SL": "🛑 وقف", "LEADER": "🐋 المحفظة باعت", "TIME": "⏰ خلص الوقت",
               "MANUAL": "✋ يدوي", "GONE": "❔ التوكن مش في المحفظة", "GOAL": "🏁 وصلت لهدف الربح"}
 
 
@@ -76,6 +77,8 @@ class PumpTrader:
         self._goal = None
         self._solusd = None
         self._auto_at = 0.0
+        self._risk_failed = set()
+        self.scan_lock = threading.Lock()
         self._bal_at_try = 0.0
         self._cleanup_at = time.time()
         self.auto_last = (0.0, [])                # last scan: [(mint, info, reason or None)]
@@ -87,7 +90,7 @@ class PumpTrader:
 
     @property
     def mode(self) -> str:
-        return self.cfg.get("mode", "paper")
+        return "live" if self.cfg.get("mode") == "live_v2" else "paper"
 
     def _warn(self, key: str, text: str, every: float = 1800):
         if time.time() - self._warned.get(key, 0) > every:
@@ -211,9 +214,10 @@ class PumpTrader:
     # ---------------- state ----------------
     def positions(self, mode: str | None = None) -> dict:
         mode = mode or self.mode
-        if mode not in self._pos:
-            self._pos[mode] = storage.get(f"pump:pos:{mode}", {}) or {}
-        return self._pos[mode]
+        with self.lock:
+            if mode not in self._pos:
+                self._pos[mode] = storage.get(f"pump:pos:{mode}", {}) or {}
+            return self._pos[mode]
 
     def _save_positions(self, mode: str):
         storage.put(f"pump:pos:{mode}", self._pos.get(mode, {}))
@@ -235,12 +239,13 @@ class PumpTrader:
         """Today's closed result in SOL (owner's day), from the trade journal. Cached a minute."""
         mode = mode or self.mode
         hit = self._day.get(mode)
-        if hit and time.time() - hit[0] < 60:
+        if hit and time.time() - hit[0] < 60 and hit[0] >= self._day_start():
             return hit[1]
         start, total = self._day_start(), 0.0
         try:
             rows = storage.closed_trades(300, f"pump_{mode}")
         except Exception:
+            self._risk_failed.add(mode)
             return hit[1] if hit else 0.0
         for t in rows:
             ts = t.get("ts")
@@ -251,6 +256,7 @@ class PumpTrader:
                     ts = None
             if ts is not None and ts >= start and t.get("pnl_sol") is not None:
                 total += float(t["pnl_sol"])
+        self._risk_failed.discard(mode)
         self._day[mode] = (time.time(), total)
         return total
 
@@ -272,7 +278,7 @@ class PumpTrader:
         for i in range(0, len(mints), 30):
             chunk = mints[i:i + 30]
             try:
-                r = self.http.get(DEX + ",".join(chunk), timeout=15)
+                r = self.http.get(DEX + ",".join(chunk), timeout=(2, 3))
                 if r.status_code != 200:
                     continue
                 data = r.json()
@@ -289,7 +295,7 @@ class PumpTrader:
                 except ValueError:
                     continue
                 liq = float((p.get("liquidity") or {}).get("usd") or 0)
-                if price <= 0 or (base in out and out[base]["liq"] >= liq):
+                if not risk.valid(price) or (base in out and out[base]["liq"] >= liq):
                     continue
                 out[base] = {"price_sol": price, "symbol": (p.get("baseToken") or {}).get("symbol") or short(base),
                              "liq": liq, "mcap": p.get("marketCap") or p.get("fdv"), "pair": p}
@@ -433,22 +439,22 @@ class PumpTrader:
         leaders = self.leaders()
         events = self.poll(leaders) if leaders else []
         self.last_poll = time.time()
-        with self.lock:
-            for ev in events:
-                try:
-                    self.handle(ev)
-                except Exception as e:
-                    log.exception("pump handle failed")
-                    self._warn("handle", f"⚠️ pump.fun: {type(e).__name__}: {str(e)[:150]}", 600)
+        for ev in events:
             try:
-                self.auto_scan()
+                self.handle(ev)
             except Exception as e:
-                log.exception("pump auto scan failed")
-                self._warn("auto", f"⚠️ pump.fun (اختيار تلقائي): {type(e).__name__}: {str(e)[:150]}", 1800)
-            self.manage()
-            self.refresh_balance()
-            self.sol_usd()
-            if time.time() - self._cleanup_at > 900 and self.address() and self.mode == "live":
+                log.exception("pump handle failed")
+                self._warn("handle", f"⚠️ pump.fun: {type(e).__name__}: {str(e)[:150]}", 600)
+        try:
+            self.auto_scan()
+        except Exception as e:
+            log.exception("pump auto scan failed")
+            self._warn("auto", f"⚠️ pump.fun (اختيار تلقائي): {type(e).__name__}: {str(e)[:150]}", 1800)
+        self.refresh_balance()
+        self.sol_usd()
+        with self.lock:
+            if (self.mode == "live" and time.time()-self._cleanup_at > 900 and self.address()
+                    and not self.positions("live") and not storage.get("pump:pending", {})):
                 self._cleanup_at = time.time()
                 if not self.rpc.busy_at or time.time() - self.rpc.busy_at > 60:
                     self._close_empty()
@@ -502,12 +508,13 @@ class PumpTrader:
                         self.recent.appendleft((time.time(), ev, "🐋 باعت ← هبيع"))
                         self.sell(mint, "LEADER", mode=mode, leader_ev=ev)
             return
-        why = self.skip_reason(ev)
+        why = self._prepare(ev)
+        if not why and not self.buy(ev):
+            why = "لم يتأكد الشراء"
         self.recent.appendleft((time.time(), ev, why or "✅ نسخت"))
         if why:
             log.info("pump skip %s from %s: %s", short(mint), short(ev["leader"]), why)
             return
-        self.buy(ev)
 
     def skip_reason(self, ev: dict) -> str | None:
         cfg, mint, now = self.cfg, ev["mint"], time.time()
@@ -544,8 +551,20 @@ class PumpTrader:
         if len(pos) >= cfg["max_positions"]:
             return "وصلت لأقصى عدد صفقات"
         size = self.trade_size()
-        if self.day_pnl() <= -cfg["daily_loss_trades"] * size:
-            return "وقف الخسارة اليومي"
+        pnl = self.day_pnl()
+        if self.mode in self._risk_failed:
+            return "سجل الخسائر غير متاح"
+        if self.mode == 'live' and not storage.DB:
+            return 'الحقيقي يتطلب قاعدة بيانات لحفظ التنفيذ'
+        if self.mode == 'live' and storage.get('pump:pending', {}):
+            return 'عملية محتاجة مطابقة'
+        rejected = risk.budget(cfg, size, pos, pnl, self.mode == 'live')
+        if rejected:
+            return rejected
+        if now - storage.get('pump:last:' + self.mode, 0) < cfg['entry_delay_sec']:
+            return 'فاصل أمان بين المشتريات'
+        if any(p.get("retry") or now - p.get("quote_at", 0) > 30 for p in pos.values()):
+            return 'مركز بدون سعر حديث أو بانتظار الخروج'
         n = cfg.get("min_wallets_agree", 1)
         if not auto and len(self._buys.get(mint, {})) < n:
             return f"مستني {n} محافظ يشتروها"
@@ -559,7 +578,9 @@ class PumpTrader:
                 bal = self.wallet_balance(max_age=20)
             except Exception:
                 bal = None
-            if bal is not None and bal < need:
+            if bal is None:
+                return "تعذر التحقق من الرصيد"
+            if not risk.valid(bal) or bal < need:
                 self._warn("lowbal", f"💰 pump.fun: رصيد محفظة البوت {bal:.4f} SOL مش كفاية لصفقة جديدة "
                                      f"(محتاج {need:.3f} SOL). ابعت SOL أو قلّل مبلغ الصفقة من ⚙️.", 3600)
                 return "الرصيد مش كفاية"
@@ -590,28 +611,72 @@ class PumpTrader:
                 "b1": int(h1.get("buys") or 0)}
 
     def _auto_reject(self, k: dict) -> str | None:
-        a = self.cfg["auto"]
-        if k["age_min"] < a["min_age_min"]:
-            return "جديدة أوي"
-        if k["age_min"] > a["max_age_hours"] * 60:
-            return "قديمة"
-        if k["liq"] < a["min_liquidity_usd"]:
-            return "سيولة قليلة"
-        if not a["min_mcap_usd"] <= k["mcap"] <= a["max_mcap_usd"]:
-            return "القيمة السوقية برّة المدى"
-        if k["vol_h1"] < a["min_volume_h1_usd"]:
-            return "تداول قليل"
-        if k["ch_m5"] <= 0:
-            return "بتنزل دلوقتي"
-        if not a["min_change_h1_pct"] <= k["ch_h1"] <= a["max_change_h1_pct"]:
-            return "طالعة كتير أوي" if k["ch_h1"] > a["max_change_h1_pct"] else "مفيش صعود كفاية"
-        if k["b1"] < a["min_buys_h1"]:
-            return "مشترين قليلين"
-        if k["b5"] < a["min_buy_sell_ratio_m5"] * max(1, k["s5"]):
-            return "البيع قريب من الشرا"
-        return None
+        return risk.signal(k, self.cfg['auto'])
 
-    def auto_scan(self, force: bool = False):
+    def _prepare(self, ev):
+        with self.lock:
+            ev['checked_mode'] = self.mode
+            why = self.skip_reason(ev)
+        return why or self._screen(ev)
+
+    def _creator_activity(self, creator, mint):
+        # A small sample, not an assertion about all wallets controlled by a creator.
+        if not solana.is_address(creator):
+            return 'عنوان المطور غير صالح'
+        rows = self.rpc.signatures(creator, limit=5)
+        if not rows:
+            return 'لا يوجد سجل متاح للمطور'
+        for row in rows:
+            if row.get('err') or time.time()-(row.get('blockTime') or time.time()) > 3600:
+                continue
+            tx = self.rpc.transaction(row['signature'])
+            if not tx or not tx.get('meta'):
+                return 'تعذر فحص تحركات المطور'
+            def quantity(field):
+                return sum(int(b['uiTokenAmount']['amount']) for b in tx['meta'][field]
+                           if b.get('owner') == creator and b.get('mint') == mint)
+            if quantity('preTokenBalances') > quantity('postTokenBalances'):
+                return 'المطور قلل حيازته مؤخرًا'
+
+    def _screen(self, ev):
+        mint = ev['mint']
+        if not solana.is_address(mint):
+            return 'عنوان غير صالح'
+        try:
+            r = self.http.get(f'https://api.rugcheck.xyz/v1/tokens/{mint}/report',
+                              timeout=(2, 4), allow_redirects=False)
+            if r.status_code != 200:
+                return 'تقرير المخاطر غير متاح'
+            report = r.json()
+            reason = (risk.screen(report, mint, self.cfg) or
+                      self._creator_activity(report['creator'], mint))
+            if reason:
+                return reason
+            info = self.token_info([mint]).get(mint)
+            if not info:
+                return 'لا يوجد سعر حديث'
+            metrics = self._metrics(info['pair'])
+            reason = self._auto_reject(metrics)
+            if reason:
+                return reason
+            ref = ev.get('price_sol') or ev['sol']/ev['tokens']
+            if not risk.valid(ref) or abs(info['price_sol']/ref - 1)*100 > self.cfg['max_quote_jump_pct']:
+                return 'تغير السعر قبل الشراء'
+            if ev.get('liq') and info['liq'] < ev['liq']*.9:
+                return 'هبوط سريع في السيولة'
+            ev.update(price_sol=info['price_sol'], metrics=metrics, checked=time.time())
+        except (solana.RpcError, requests.RequestException, ValueError, TypeError, KeyError, ZeroDivisionError):
+            return 'تعذر فحص مخاطر العملة'
+
+    def auto_scan(self, force=False):
+        if not self.scan_lock.acquire(False):
+            return
+        try:
+            self._scan(force)
+        finally:
+            self.scan_lock.release()
+
+    def _scan(self, force):
         """Look at pump.fun tokens on DexScreener and buy the strongest one that passes every filter."""
         a = self.cfg.get("auto") or {}
         if not a.get("enabled") or not self.cfg.get("enabled", True):
@@ -644,12 +709,12 @@ class PumpTrader:
             why = (f"+{k['ch_h1']:.0f}% في ساعة، الشراء {k['b5'] / max(1, k['s5']):.1f}x البيع آخر 5 دقايق، "
                    f"تداول ${k['vol_h1']:,.0f} في الساعة، قيمة سوقية ${k['mcap']:,.0f}")
             ev = {"type": "buy", "mint": m, "sol": 0.0, "tokens": 0.0, "leader": "auto", "time": time.time(),
-                  "price_sol": t["price_sol"], "why": why, "symbol": t["symbol"]}
-            reason = self.skip_reason(ev)
+                  "price_sol": t["price_sol"], "liq": t["liq"], "why": why, "symbol": t["symbol"]}
+            reason = self._prepare(ev)
+            if not reason and not self.buy(ev):
+                reason = "لم يتأكد الشراء"
             self.recent.appendleft((time.time(), ev, reason or "🤖 اشتريت"))
             decided.append((m, t, reason or "🤖 اشتريت"))
-            if not reason:
-                self.buy(ev)
             break                                          # at most one buy per scan
         done = {m for m, _, _ in decided}
         self.auto_last = (time.time(), decided + [x for x in scan if x[0] not in done])
@@ -665,7 +730,7 @@ class PumpTrader:
             raise TradeError(f"PumpPortal HTTP {r.status_code}: {r.text[:120]}")
         return r.content
 
-    def _execute(self, raw: bytes, pre: int, max_spend: int) -> tuple[str, bool, object]:
+    def _execute(self, raw, pre, max_spend, mint, action, context):
         """Sign, simulate (refuse if it would cost more than max_spend lamports), send, wait.
         Returns (signature, confirmed, error)."""
         try:
@@ -681,31 +746,80 @@ class PumpTrader:
         spend = pre - sim["lamports_after"]
         if spend > max_spend:
             raise TradeError(f"العملية كانت هتصرف {spend / L:.4f} SOL (الحد {max_spend / L:.4f})، رفضتها للأمان")
+        if action == 'buy' and (self.e.paused() or self.mode != 'live' or not self.e.live_allowed()
+                                or time.time()-context['checked'] > 10):
+            raise TradeError('إشارة منتهية أو التداول متوقف')
+        if action == 'sell' and (not sim.get('lamports_after') or spend >= 0):
+            raise TradeError('المحاكاة لا تظهر عائد بيع موجب')
+        sig = solana.tx_signature(tx)
+        # Write intent before broadcasting. Ambiguous RPC failures must not trigger another order.
+        pending = storage.get('pump:pending', {}) or {}
+        if mint in pending:
+            raise TradeError("عملية قيد المطابقة")
+        pending[mint] = dict(sig=sig, action=action, at=time.time(), context=context)
+        storage.put('pump:pending', pending)
+        self._bal_at_try = 0
+        self._bal = (0.0, None)
         try:
-            sig = self.rpc.send(tx)
-        except solana.RpcError as e:
-            raise TradeError(f"سيرفر سولانا مشغول: {e}") from None
-        self._bal = (0.0, self._bal[1])
-        self._bal_at_try = 0.0
-        ok, err = self.rpc.confirm(sig, 45)
-        return sig, ok, err
+            if self.rpc.send(tx) != sig:
+                raise TradeError("توقيع غير مطابق")
+            self.rpc.confirm(sig, 8)
+        except solana.RpcError:
+            pass
+        return self._receipt(mint, pending[mint])
 
-    def _holding(self, mint: str, tries: int = 4) -> dict | None:
-        """Our token account for mint, or None. Raises TradeError if the server never answered."""
-        answered = False
-        for i in range(tries):
-            try:
-                held, _ = self.rpc.token_accounts(self.address())
-                answered = True
-                if mint in held:
-                    return held[mint]
-            except solana.RpcError:
-                pass
-            if i < tries - 1:
-                time.sleep(1.5 * (i + 1))
-        if not answered:
-            raise TradeError("سيرفر سولانا مشغول ومش قادر أشوف التوكنز اللي في المحفظة")
-        return None
+    def _clear(self, mint):
+        pending = storage.get('pump:pending', {}) or {}
+        pending.pop(mint, None)
+        storage.put('pump:pending', pending)
+
+    def _receipt(self, mint, item):
+        sig = item['sig']
+        try:
+            tx = self.rpc.transaction(sig)
+        except solana.RpcError:
+            tx = None
+        if not tx or not tx.get('meta') or tx['transaction']['signatures'][0] != sig:
+            raise TradeError('بانتظار مطابقة المعاملة ' + sig)
+        if tx['meta']['err'] is not None:
+            storage.put('pump:failed:'+mint, time.time())
+            self._clear(mint)
+            raise TradeError('فشلت المعاملة على الشبكة ' + sig)
+        matches = [t for t in solana.trades_in_tx(tx, self.address())
+                   if t['mint'] == mint and t['type'] == item['action']]
+        if len(matches) != 1:
+            raise TradeError('المعاملة تحتاج مراجعة يدوية ' + sig)
+        t = matches[0]
+        # Recoverable token-account rent isn't trading P&L.
+        meta = tx['meta']
+        indices = {b['accountIndex'] for side in ('preTokenBalances','postTokenBalances')
+                   for b in meta[side] if b.get('owner') == self.address() and b['mint'] == mint}
+        rent = sum(meta['postBalances'][i]-meta['preBalances'][i] for i in indices)/L
+        net = t['sol'] - rent if item['action']=='buy' else t['sol'] + rent
+        if not risk.valid(net) or not risk.valid(t['tokens']):
+            raise TradeError('صافي غير متوقع، راجع المعاملة ' + sig)
+        return dict(sig=sig, cost=net, proceeds=net, tokens=t['tokens'], fee=meta['fee']/L,
+                    rent=rent, settled=tx.get('blockTime') or item['at'])
+
+    def reconcile(self):
+        with self.lock:
+            for mint, item in (storage.get('pump:pending', {}) or {}).items():
+                try:
+                    res = self._receipt(mint, item)
+                    ctx = item['context']
+                    pos = self.positions('live').get(mint)
+                    if pos and res['sig'] in (pos.get('sig'), pos.get('last_sell')):
+                        raise TradeError('راجع حفظ المعاملة '+item['sig'])
+                    elif item['action']=='buy' and not pos:
+                        self.buy(ctx, res)
+                    elif item['action']=='sell' and pos:
+                        self.sell(mint, ctx['reason'], 'live', receipt=res)
+                    elif ctx.get('reason') == 'ORPHAN':
+                        self._record_orphan(mint, res)
+                    else:
+                        raise TradeError('راجع السجل قبل أي أمر آخر ' + item['sig'])
+                except TradeError as e:
+                    self._warn('pending:'+mint, str(e), 180)
 
     def _balance_now(self) -> int:
         try:
@@ -715,28 +829,22 @@ class PumpTrader:
         self._bal = (time.time(), lam / L)
         return lam
 
-    def _live_buy(self, mint: str, amount: float) -> dict:
-        cfg, me = self.cfg, self.address()
+    def _holding_exists(self, mint):
+        return mint in self.rpc.token_accounts(self.address())[0]
+
+    def _live_buy(self, mint, amount, ev) -> dict:
+        cfg = self.cfg
         pre = self._balance_now()
         lam = int(amount * L)
-        if pre < lam + int(cfg["reserve_sol"] * L):
+        if self._holding_exists(mint):
+            raise TradeError('يوجد رصيد سابق للعملة، راجع المحفظة')
+        if pre < lam + int((cfg["reserve_sol"]+.006+cfg["priority_fee_sol"]+amount*cfg["slippage_pct"]/100) * L):
             raise TradeError(f"رصيد محفظة البوت {pre / L:.4f} SOL مش كفاية")
         raw = self._portal("buy", mint, amount, True, cfg["slippage_pct"])
         bound = int(lam * (1 + cfg["slippage_pct"] / 100) + cfg["priority_fee_sol"] * L + 0.006 * L)
-        sig, ok, err = self._execute(raw, pre, bound)
-        if not ok and err != "timeout":
-            raise TradeError(f"الشراء فشل على الشبكة ({str(err)[:80]}): {sig}")
-        try:
-            h = self._holding(mint, tries=6 if not ok else 4)   # a late confirmation still counts
-        except TradeError:
-            h = None
-        if not h:
-            raise TradeError(f"الشراء ما اتأكدش ومش لاقي التوكن في المحفظة (هيظهر في 🧹 لو وصل): {sig}")
-        try:
-            post = self.rpc.balance(me)
-        except solana.RpcError:
-            post = pre - int(amount * L) - 2_500_000          # estimate when the server is busy
-        return {"sig": sig, "cost": (pre - post) / L, "tokens": h["amount"] / 10 ** h["decimals"]}
+        if self.e.paused() or self.mode != 'live' or time.time()-ev['checked'] > 10:
+            raise TradeError('توقف الشراء أو انتهت صلاحية السعر')
+        return self._execute(raw, pre, bound, mint, 'buy', ev)
 
     def _close_empty(self) -> float:
         """Close empty token accounts and get their rent back (~0.002 SOL each)."""
@@ -755,45 +863,49 @@ class PumpTrader:
             log.info("close empty accounts: %s", e)
             return 0.0
 
-    def _live_sell(self, mint: str) -> dict | None:
-        cfg, me = self.cfg, self.address()
+    def _live_sell(self, mint, reason='ORPHAN'):
+        if mint in (storage.get('pump:pending', {}) or {}):
+            raise TradeError('عملية قيد المطابقة')
+        cfg = self.cfg
         pre = self._balance_now()
-        max_spend = int(cfg["priority_fee_sol"] * L + 0.01 * L)       # a sell must not cost SOL beyond fees
-        last = None
-        for slip in sorted({cfg["slippage_pct"], max(25, cfg["slippage_pct"] + 10), 40}):
-            try:
-                raw = self._portal("sell", mint, "100%", False, slip)
-                sig, ok, err = self._execute(raw, pre, max_spend)
-                if not ok:
-                    gone = err == "timeout" and self._holding(mint, tries=3) is None
-                    if not gone:
-                        raise TradeError(f"البيع ما اتأكدش ({str(err)[:80]}): {sig}")
-                try:
-                    post = self.rpc.balance(me)
-                except solana.RpcError:
-                    post = pre
-                self._bal = (time.time(), post / L)
-                refund = self._close_empty() if not self.rpc.busy_at or time.time() - self.rpc.busy_at > 30 else 0.0
-                return {"sig": sig, "proceeds": (post - pre) / L + refund}
-            except TradeError as e:
-                last = e
-                if "للأمان" in str(e) or "مشغول" in str(e):
-                    raise
-                log.info("pump sell %s with slippage %s failed: %s", short(mint), slip, e)
-                if "المحاكاة" in str(e) or "PumpPortal" in str(e):
-                    if self._holding(mint, tries=2) is None:       # nothing left to sell
-                        return None
-        raise last or TradeError("البيع فشل")
+        raw = self._portal('sell', mint, '50%' if reason == 'PARTIAL' else '100%', False, cfg['slippage_pct'])
+        return self._execute(raw, pre, int(cfg['priority_fee_sol']*L+.01*L), mint, 'sell', {'reason':reason})
 
-    def buy(self, ev: dict):
-        cfg, mint, mode = self.cfg, ev["mint"], self.mode
-        symbol = ev.get("symbol") or short(mint)
-        size = self.trade_size(mode)
+    def _commit_fill(self, mode, updated, symbol, side, reason, data):
+        paper = None
+        if mode == 'paper':
+            paper = self.paper_balance() + (1 if side == 'sell' else -1)*data['sol']
+        try:
+            storage.pump_fill(mode, updated, symbol, side, reason, data, paper)
+        except Exception:
+            # An interrupted COMMIT may have succeeded. Always reload before retry.
+            self._pos.pop(mode, None)
+            self._paper = None
+            self._day.pop(mode, None)
+            raise
+        self._pos[mode] = updated
+        if paper is not None:
+            self._paper = paper
+
+    def buy(self, ev, receipt=None):
+        with self.lock:
+            if not receipt and ev.get('checked_mode') != self.mode:
+                return
+            return self._buy(ev, receipt)
+
+    def _buy(self, ev, receipt=None):
+        cfg, mint, mode = self.cfg, ev['mint'], 'live' if receipt else self.mode
+        symbol = ev.get('symbol') or short(mint)
+        if not receipt:
+            size = self.trade_size(mode)
+            if (time.time()-ev.get('checked', 0)>10 or self.skip_reason(ev)
+                    or risk.budget(cfg, size, self.positions(mode), self.day_pnl(mode), mode=='live')):
+                return
         if mode == "live":
             try:
-                res = self._live_buy(mint, size)
-            except TradeError as e:
-                self.recent[0] = (self.recent[0][0], ev, "❌ الشراء فشل")
+                res = receipt or self._live_buy(mint, size, ev)
+            except (TradeError, solana.RpcError) as e:
+                self.recent.appendleft((time.time(), ev, "❌ الشراء غير مؤكد"))
                 log.warning("pump buy %s failed: %s", short(mint), e)
                 return self._warn("buy:" + str(e)[:40], f"❌ pump.fun: مقدرتش أشتري {symbol}: {e}", 300)
             cost, tokens, sig = res["cost"], res["tokens"], res["sig"]
@@ -804,21 +916,23 @@ class PumpTrader:
             if bal < size:
                 return self._warn("paper_bal", "🧪 pump.fun: الرصيد الورقي خلص.", 3600)
             cost, tokens, sig = size, size / fill, None
-            self._set_paper(bal - cost)
-        if not ev.get("symbol"):
-            symbol = (self.token_info([mint]).get(mint) or {}).get("symbol") or symbol
+
+        opened = res["settled"] if mode == 'live' else time.time()
         pos = {"mint": mint, "symbol": symbol, "cost": cost, "tokens": tokens, "entry": cost / tokens,
-               "opened": time.time(), "leaders": [ev["leader"]], "leader_sol": ev["sol"], "sig": sig}
-        self.positions(mode)[mint] = pos
-        self._save_positions(mode)
+               "opened": opened, "peak": cost/tokens, "quote_at": opened, "leaders": [ev["leader"]], "leader_sol": ev["sol"], "sig": sig}
+        storage.put("pump:last:"+mode, opened)
+        updated = {**self.positions(mode), mint:pos}
         cool = storage.get("pump:cool", {}) or {}
         cool = {k: t for k, t in cool.items() if time.time() - t < 86400}
         cool[mint] = time.time()
         storage.put("pump:cool", cool)
         log.info("pump %s buy %s (%s) cost %.5f SOL tokens %.0f via %s", mode, symbol, short(mint), cost, tokens,
                  "auto" if ev["leader"] == "auto" else short(ev["leader"]))
-        storage.log_trade(f"pump_{mode}", symbol, "buy", "OPEN",
-                          {"mint": mint, "sol": cost, "leader": ev["leader"], "sig": sig, "source": "pump"})
+        self._commit_fill(mode, updated, symbol, "buy", "OPEN",
+                          {"mint": mint, "sol": cost, "leader": ev["leader"], "sig": sig, "source": "pump",
+                           "tokens":tokens, "entry":pos["entry"], "metrics":ev.get("metrics"),
+                           "ref":ev.get("price_sol"), "ts":opened, "fee":res["fee"] if sig else 0,
+                           "rent":res["rent"] if sig else 0})
         tag = "🧪 " if mode == "paper" else ""
         if ev["leader"] == "auto":
             head = (f"{tag}🤖🐸 البوت اختار واشترى {symbol}\n"
@@ -829,9 +943,11 @@ class PumpTrader:
             head = (f"{tag}🐸 نسخت شراء {symbol}\n"
                     f"دفعت {sol(cost)} SOL | المحفظة {short(ev['leader'])} اشترت بـ {ev['sol']:.2f} SOL\n"
                     f"بيع عند +{cfg['take_profit_pct']}% أو -{cfg['stop_loss_pct']}% أو لما تبيع")
+        head += f"\nنصف الكمية عند +{cfg['partial_at_pct']}% ووقف متحرك بعد +{cfg['trail_start_pct']}%."
         self.e.notify(head + (f"\nsolscan.io/tx/{sig}" if sig else ""))
+        return True
 
-    def sell(self, mint: str, reason: str, mode: str | None = None, leader_ev: dict | None = None) -> str:
+    def sell(self, mint: str, reason: str, mode: str | None = None, leader_ev: dict | None = None, receipt=None) -> str:
         mode = mode or self.mode
         with self.lock:
             pos = self.positions(mode).get(mint)
@@ -840,41 +956,49 @@ class PumpTrader:
             cfg, sig = self.cfg, None
             if mode == "live":
                 try:
-                    res = self._live_sell(mint)
+                    res = receipt or self._live_sell(mint, reason)
                 except (TradeError, solana.RpcError) as e:
                     log.warning("pump sell %s failed: %s", short(mint), e)
-                    if reason != "MANUAL" and pos.get("retry") != reason:
+                    if reason not in ("PARTIAL","MANUAL") and pos.get("retry") != reason:
                         pos["retry"] = reason                   # manage() keeps trying this exit
                         self._save_positions(mode)
                     self._warn("sell:" + mint, f"❌ pump.fun: مقدرتش أبيع {pos['symbol']}: {e}\n"
                                                "هحاول تاني في الدورة الجاية.", 300)
                     return f"❌ البيع فشل: {e}"
-                if res is None:
-                    reason, proceeds = "GONE", 0.0
-                else:
-                    proceeds, sig = res["proceeds"], res["sig"]
+                proceeds, sig = res["proceeds"], res["sig"]
+                sold = res["tokens"]
             else:
-                if leader_ev:
-                    price = leader_ev["sol"] / leader_ev["tokens"]
-                else:
-                    price = self._px.get(mint) or self.token_info([mint]).get(mint, {}).get("price_sol")
-                    if not price:
-                        return "❌ مش لاقي سعر للتوكن دلوقتي، جرّب كمان شوية."
-                proceeds = pos["tokens"] * price * (1 - cfg["paper_cost_pct"] / 100)
-                self._set_paper(self.paper_balance() + proceeds)
-            pnl = proceeds - pos["cost"]
-            pct = pnl / pos["cost"] * 100 if pos["cost"] else 0
-            self.positions(mode).pop(mint, None)
-            self._save_positions(mode)
+                price = (leader_ev["sol"]/leader_ev["tokens"] if leader_ev else
+                         self._px.get(mint) if time.time()-pos.get('quote_at',0) < 15 else None)
+                if not price:
+                    price = self.token_info([mint]).get(mint, {}).get("price_sol")
+                if not price:
+                    return "❌ لا يوجد سعر حديث للبيع الورقي"
+                sold = pos['tokens'] * (.5 if reason == 'PARTIAL' else 1)
+                proceeds = sold * price * (1 - cfg["paper_cost_pct"] / 100)
+
+            allocated = pos['cost'] * min(1, sold/pos['tokens'])
+            pnl = proceeds - allocated
+            pct = pnl / allocated * 100
+            updated = dict(self.positions(mode))
+            if sold < pos['tokens']*(1-1e-10):
+                pos = updated[mint] = dict(pos)
+                pos.update(tokens=pos['tokens']-sold, cost=pos['cost']-allocated,
+                           partial=True, last_sell=sig)
+                pos.pop('retry', None)
+            else:
+                updated.pop(mint, None)
             cool = storage.get("pump:cool", {}) or {}
             cool[mint] = time.time()
             storage.put("pump:cool", cool)
+            log.info("pump %s sell %s (%s) %s pnl %+.5f SOL", mode, pos["symbol"], short(mint), reason, pnl)
+            self._commit_fill(mode, updated, pos["symbol"], "sell", reason,
+                              {"mint": mint, "sol": proceeds, "pnl_sol": pnl, "pct": pct, "sig": sig,
+                               "source": "pump", "ts": res['settled'] if sig else time.time(),
+                               "tokens":sold, "cost":allocated, "trigger":pos.get('trigger'),
+                               "fee":res["fee"] if sig else 0, "rent":res["rent"] if sig else 0})
             self._add_day_pnl(mode, pnl)
             reached = self._goal_update(mode, pnl)
-            log.info("pump %s sell %s (%s) %s pnl %+.5f SOL", mode, pos["symbol"], short(mint), reason, pnl)
-            storage.log_trade(f"pump_{mode}", pos["symbol"], "sell", reason,
-                              {"mint": mint, "sol": proceeds, "pnl_sol": pnl, "pct": pct, "sig": sig,
-                               "source": "pump", "ts": time.time()})
             tag = "🧪 " if mode == "paper" else ""
             text = (f"{tag}🐸 بعت {pos['symbol']} ({EXIT_LABEL.get(reason, reason)})\n"
                     f"{'✅' if pnl >= 0 else '🔻'} {pnl:+.4f} SOL ({pct:+.0f}%)"
@@ -898,8 +1022,9 @@ class PumpTrader:
 
     def manage(self):
         """Take profit, stop loss and max holding time, for open positions of both modes."""
-        open_ = {m: p for mode in ("live", "paper") for m, p in self.positions(mode).items()}
-        if not open_ or time.time() - self._px_at < self.cfg.get("price_check_sec", 15):
+        with self.lock:
+            open_ = {m: p for mode in ("live", "paper") for m, p in self.positions(mode).items()}
+        if not open_:
             return
         self._px_at = time.time()
         info = self.token_info(list(open_))
@@ -907,24 +1032,34 @@ class PumpTrader:
         for mode in ("live", "paper"):
             for mint, pos in list(self.positions(mode).items()):
                 try:
-                    self._manage_one(mode, mint, pos, info, cfg)
+                    with self.lock:
+                        if open_.get(mint) and self.positions(mode).get(mint) is pos:
+                            self._manage_one(mode, mint, pos, info, cfg)
                 except Exception as e:
                     log.warning("pump manage %s: %s: %s", short(mint), type(e).__name__, str(e)[:150])
 
     def _manage_one(self, mode: str, mint: str, pos: dict, info: dict, cfg: dict):
         p = (info.get(mint) or {}).get("price_sol")
+        now = time.time()
+        if mode == 'live':
+            if mint in (storage.get('pump:pending', {}) or {}):
+                return
+            if now - storage.get('pump:failed:'+mint, 0) < 15:
+                return
         if p:
             self._px[mint] = p
-        if pos.get("retry"):
-            return self.sell(mint, pos["retry"], mode=mode)
-        if p:
-            chg = p / pos["entry"] - 1
-            if chg >= cfg["take_profit_pct"] / 100:
-                return self.sell(mint, "TP", mode=mode)
-            if chg <= -cfg["stop_loss_pct"] / 100:
-                return self.sell(mint, "SL", mode=mode)
-        if time.time() - pos["opened"] > cfg["max_hold_min"] * 60:
-            return self.sell(mint, "TIME", mode=mode)
+            pos['quote_at'] = now
+        elif now-pos.get('quote_at',0)>30:
+            self._warn('quote:'+mint, '⚠️ تعذر تسعير '+pos['symbol']+'، راجع المركز فوراً', 90)
+        peak = pos.get('peak')
+        reason = pos.get('retry') or risk.exit_rule(pos, p, now, cfg)
+        if peak != pos.get('peak'):
+            self._save_positions(mode)
+        if reason:
+            if not pos.get('retry') or not pos.get('trigger'):
+                pos['trigger'] = dict(at=now, price=p, peak=pos.get('peak'), reason=reason)
+            log.info('pump exit trigger %s %s', short(mint), pos['trigger'])
+            return self.sell(mint, reason, mode=mode)
 
     def orphans(self) -> dict:
         """Tokens in the bot wallet that no open position tracks (e.g. a buy that confirmed late).
@@ -940,16 +1075,20 @@ class PumpTrader:
 
     def sell_orphan(self, mint: str) -> str:
         with self.lock:
+            if mint in self.positions("live"):
+                return "الصفقة مسجلة، افتح قائمة الصفقات"
             try:
                 res = self._live_sell(mint)
             except TradeError as e:
                 return f"❌ البيع فشل: {e}"
-            self._orph = (0.0, None)
-            if res is None:
-                return "التوكن ده مش في المحفظة."
-            storage.log_trade("pump_live", short(mint), "sell", "MANUAL",
+            return self._record_orphan(mint,res)
+
+    def _record_orphan(self,mint,res):
+        self._orph = (0.0, None)
+        storage.log_trade("pump_live", short(mint), "sell", "MANUAL",
                               {"mint": mint, "sol": res["proceeds"], "sig": res["sig"], "source": "pump"})
-            return f"✅ بعت {short(mint)} ورجع {res['proceeds']:+.4f} SOL\nsolscan.io/tx/{res['sig']}"
+        self._clear(mint)
+        return f"✅ بعت {short(mint)} ورجع {res['proceeds']:+.4f} SOL\nsolscan.io/tx/{res['sig']}"
 
     def withdraw(self, to: str) -> tuple[str, float]:
         """Send the bot wallet's SOL to the owner's address (keeps a little if positions are open)."""

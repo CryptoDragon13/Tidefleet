@@ -271,3 +271,33 @@ def vault_secret(name: str) -> str:
     except Exception as e:
         logging.getLogger("storage").warning("Vault read failed: %s", type(e).__name__)
         return ""
+
+
+def pump_fill(mode, positions, symbol, side, event, data, paper=None):
+    """Commit the position, trade and pending-signature removal together on Postgres."""
+    if not DB:
+        if paper is not None:
+            put('pump:paper_balance',paper)
+        put('pump:pos:'+mode, positions)
+        log_trade('pump_'+mode,symbol,side,event,data)
+        if data.get('sig'):
+            pending = get('pump:pending', {})
+            pending.pop(data['mint'], None)
+            put('pump:pending',pending)
+        return
+    from psycopg.types.json import Jsonb
+    with connect() as db, db.transaction():
+        if paper is not None:
+            db.execute("INSERT INTO tradebot.kv(key,value) VALUES('pump:paper_balance',%s) ON CONFLICT(key) "
+                       "DO UPDATE SET value=excluded.value,updated_at=now()", (Jsonb(paper),))
+        if data.get('sig'):
+            row = db.execute("UPDATE tradebot.kv SET value=value-%s::text,updated_at=now() "
+                             "WHERE key='pump:pending' AND value->%s::text->>'sig'=%s RETURNING key",
+                             (data['mint'], data['mint'], data['sig'])).fetchone()
+            if not row:
+                raise RuntimeError('Pending signature mismatch')
+        db.execute("INSERT INTO tradebot.kv(key,value) VALUES(%s,%s) ON CONFLICT(key) "
+                   "DO UPDATE SET value=excluded.value,updated_at=now()",
+                   ('pump:pos:'+mode, Jsonb(positions)))
+        db.execute("INSERT INTO tradebot.trades(mode,symbol,side,event,data) VALUES(%s,%s,%s,%s,%s)",
+                   ('pump_'+mode,symbol,side,event,Jsonb(data)))

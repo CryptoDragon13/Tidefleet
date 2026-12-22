@@ -71,12 +71,16 @@ class PumpUI:
         addr = pf.address()
         pos = pf.positions(mode)
         lines = ["🐸 pump.fun — نسخ محافظ سولانا", f"الوضع: {PUMP_MODE[mode]}"]
+        pending = storage.get("pump:pending", {}) or {}
+        if pending:
+            lines.append(f"⚠️ {len(pending)} عملية حقيقية قيد المطابقة. الشراء الحقيقي متوقف لحين حسمها.")
         if addr:
             lines.append(f"👛 محفظة البوت (دوس عليها تتنسخ):\n<code>{addr}</code>")
             lines.append(self._bal_line())
         else:
             lines.append("👛 لسه معملتش محفظة البوت.")
         if mode == "paper":
+            lines.append("الشراء ورقي. المراكز الحقيقية السابقة تظل تحت المتابعة.")
             lines.append(f"الرصيد الورقي: {pf.paper_balance():,.4f} SOL")
         n_manual = len([a for a in c.get("wallets") or []])
         n_auto = len(pf.discovered())
@@ -164,7 +168,7 @@ class PumpUI:
             self.pump_cache = [(mode, mint) for mode, mint, _ in items]
             lines, rows = ["📈 صفقات pump.fun"], []
             for i, (mode, mint, p) in enumerate(items):
-                px = (info.get(mint) or {}).get("price_sol") or pf._px.get(mint)
+                px = (info.get(mint) or {}).get("price_sol")
                 now = f"{(px / p['entry'] - 1) * 100:+.0f}%" if px else "مفيش سعر لسه"
                 tag = "🧪" if mode == "paper" else "💰"
                 lines.append(f"\n{i + 1}. {tag} {html.escape(p['symbol'])} | دفعت {p['cost']:.4f} SOL | دلوقتي {now}\n"
@@ -277,20 +281,22 @@ class PumpUI:
                  f" | مع المحفظة {'✅' if c.get('sell_with_leader', True) else '⬜'}",
                  f"تجاهل شراء المحفظة لو أقل من {ml} SOL (عشان الطُعم)",
                  f"اشتري لما {ag} محفظة أو أكتر يشتروا نفس العملة",
-                 f"وقف يومي بعد خسارة {c['daily_loss_trades']} صفقات ({c['daily_loss_trades'] * self.pump.trade_size(network=False):.2f} SOL)",
+                 f"ميزانية المخاطر اليومية شاملة المراكز المفتوحة {min(c['daily_cap_sol'], c['daily_loss_trades']*self.pump.trade_size(network=False)):.4f} SOL",
+                 f"بيع نصف الكمية عند +{c['partial_at_pct']}% ووقف متحرك {c['trail_pct']}% من القمة بعد +{c['trail_start_pct']}%",
+                 "الوقف يعتمد على توفر السعر والتنفيذ وقد تتجاوزه الخسارة.",
                  f"Slippage {c['slippage_pct']}% | رسوم أولوية {c['priority_fee_sol']} SOL"]
         rows = [
-            [(mk(pct, 10, "📈 10%"), "s:pump.size_pct:10"), (mk(pct, 15, "15%"), "s:pump.size_pct:15"),
+            [(mk(pct, 3, "📈 3%"), "s:pump.size_pct:3"), (mk(pct, 15, "15%"), "s:pump.size_pct:15"),
              (mk(pct, 20, "20%"), "s:pump.size_pct:20"), (mk(pct, 30, "30% من الرصيد"), "s:pump.size_pct:30")],
             [(mk(b if not pct else None, 0.02, "💰 ثابت 0.02"), "f:fixed:0.02"),
-             (mk(b if not pct else None, 0.05, "0.05"), "f:fixed:0.05"),
-             (mk(b if not pct else None, 0.1, "0.1 SOL"), "f:fixed:0.1")],
+             (mk(b if not pct else None, 0.01, "0.01"), "f:fixed:0.01"),
+             (mk(b if not pct else None, 0.03, "0.03 SOL"), "f:fixed:0.03")],
             [(mk(tp, 50, "🎯 +50%"), "s:pump.take_profit_pct:50"), (mk(tp, 100, "+100%"), "s:pump.take_profit_pct:100"),
              (mk(tp, 200, "+200%"), "s:pump.take_profit_pct:200")],
             [(mk(sl, 25, "🛑 -25%"), "s:pump.stop_loss_pct:25"), (mk(sl, 40, "-40%"), "s:pump.stop_loss_pct:40"),
-             (mk(sl, 60, "-60%"), "s:pump.stop_loss_pct:60")],
+             (mk(sl, 15, "-15%"), "s:pump.stop_loss_pct:15")],
             [(mk(mx, 2, "🔢 2 صفقات"), "s:pump.max_positions:2"), (mk(mx, 3, "3"), "s:pump.max_positions:3"),
-             (mk(mx, 5, "5"), "s:pump.max_positions:5")],
+             (mk(mx, 1, "1"), "s:pump.max_positions:1")],
             [(mk(ml, 0.2, "🐋 0.2"), "s:pump.min_leader_buy_sol:0.2"), (mk(ml, 0.5, "0.5"), "s:pump.min_leader_buy_sol:0.5"),
              (mk(ml, 1.0, "1 SOL"), "s:pump.min_leader_buy_sol:1.0")],
             [(mk(ag, 1, "👥 محفظة 1"), "s:pump.min_wallets_agree:1"), (mk(ag, 2, "2"), "s:pump.min_wallets_agree:2"),
@@ -309,6 +315,8 @@ class PumpUI:
         if mode not in PUMP_MODE:
             return
         if mode == "live":
+            if not storage.DB:
+                return self.show("يلزم ربط قاعدة البيانات أولاً", keyboard([[("رجوع", "f:home")]]), mid)
             if not pf.address():
                 return self.show("❌ اعمل محفظة البوت الأول وابعت عليها SOL.",
                                  keyboard([[("👛 اعمل محفظة البوت", "f:new")], [("🔙 رجوع", "f:home")]]), mid)
@@ -324,8 +332,9 @@ class PumpUI:
                 return self.show(f"⚠️ هتشغّل نسخ pump.fun بفلوس حقيقية.\n{bal}\n"
                                  f"البوت هيشتري ويبيع عملات ميم لوحده بـ {pf.trade_size(network=False):.3f} SOL في الصفقة، "
                                  f"لحد {c['max_positions']} صفقات مع بعض، والخسارة واردة جدًا.\nمتأكد؟",
-                                 keyboard([[("✅ أيوه، شغّل الحقيقي", "f:mok:live")], [("🔙 لأ، رجوع", "f:home")]]), mid)
-        self.e.set("pump.mode", mode)
+                                 keyboard([[("✅ أيوه، شغّل الحقيقي", "f:confirm2:live")], [("🔙 لأ، رجوع", "f:home")]]), mid)
+        with pf.lock:
+            self.e.set("pump.mode", "live_v2" if mode=="live" else mode)
         self.pump_home(mid, header="✅ نسخ pump.fun بقى بفلوس حقيقية." if mode == "live" else "")
 
     # ---------- the bot's own picks ----------
@@ -393,15 +402,15 @@ class PumpUI:
             "الهدف بيحدد للبوت إمتى يقف: لما الربح من الصفقات المقفولة يوصل للرقم ده، "
             "بيبطّل يشتري وبيبيع الصفقات المفتوحة، وبعدها إنت تسحب.", ""]
         size = pf.trade_size(network=False)
-        win = size * c["take_profit_pct"] / 100
+        win = size * (c['partial_at_pct'] + c['take_profit_pct']) / 200
         loss = size * c["stop_loss_pct"] / 100
         if px:
             lines += [f"سعر SOL دلوقتي: ${px:,.2f}",
                       f"بالإعدادات الحالية ({size:.3f} SOL في الصفقة"
                       + (f"، {c['size_pct']}% من الرصيد وبتكبر مع المكسب" if c.get("size_pct") else "") + "):",
-                      f"• الصفقة الكسبانة عند +{c['take_profit_pct']}% بتجيب حوالي {win:.3f} SOL ≈ ${win * px:,.2f}",
+                      f"• لو بعت نص الكمية عند الهدف الأول والباقي عند +{c['take_profit_pct']}% بتجيب حوالي {win:.3f} SOL ≈ ${win * px:,.2f}",
                       f"• الخسرانة عند -{c['stop_loss_pct']}% بتاكل حوالي {loss:.3f} SOL ≈ ${loss * px:,.2f}",
-                      "(قبل الرسوم)", ""]
+                      "تقديرات قبل الرسوم والانزلاق، وقد تزيد الخسارة", ""]
         if gs and gs.get("mode") == pf.mode:
             if gs["done"]:
                 lines.append(f"✅ وصلت للهدف ${gs['usd']:,.0f}. البوت واقف عن الشراء. حط هدف جديد عشان يكمّل.")
@@ -492,8 +501,8 @@ class PumpUI:
             return self.pump_settings(mid)
         if a == "h":
             return self.pump_history(mid)
-        if a in ("m", "mok") and len(p) == 3:
-            return self.pump_mode(p[2], mid, confirmed=a == "mok")
+        if a in ("m", "confirm2") and len(p) == 3:
+            return self.pump_mode(p[2], mid, confirmed=a == "confirm2")
         if a == "a":
             return self.pump_scan_view(mid)
         if a == "rpc":
@@ -510,8 +519,7 @@ class PumpUI:
             m = self.show("⏳ بفحص العملات…", None, mid)
 
             def job():
-                with pf.lock:
-                    pf.auto_scan(force=True)
+                pf.auto_scan(force=True)
                 self.pump_scan_view(m)
             return self.spawn(job)
         if a == "g":

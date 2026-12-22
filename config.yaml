@@ -137,14 +137,23 @@ pump:
   wallets: []                # followed wallets, added from Telegram
   max_wallets: 20
   buy_sol: 0.02              # fixed SOL per trade (used when size_pct is 0)
-  size_pct: 15               # trade size = 15% of the bot's balance (5 trades fit): grows after wins, shrinks after losses
+  size_pct: 3               # 3% of equity before minimum and cap
   min_buy_sol: 0.01          # never smaller than this (fees would eat it)
-  max_buy_sol: 0.5
+  max_buy_sol: 0.03
   min_leader_buy_sol: 0.5    # ignore smaller buys by the followed wallet (bait / dust)
   min_wallets_agree: 1       # buy only when this many followed wallets bought the same token (15 min)
-  max_positions: 5
-  take_profit_pct: 100       # sell all at +100%
-  stop_loss_pct: 40          # sell all at -40%
+  max_positions: 1
+  take_profit_pct: 50
+  stop_loss_pct: 15
+  trail_start_pct: 15
+  trail_pct: 10
+  partial_at_pct: 25
+  daily_cap_sol: 0.04
+  max_creator_pct: 3
+  max_holder_pct: 15
+  max_top10_pct: 45
+  max_quote_jump_pct: 4
+  entry_delay_sec: 300
   max_hold_min: 240          # sell after 4 hours
   sell_with_leader: true     # sell when the followed wallet sells half or more of its tokens
   pump_only: true            # only tokens made on pump.fun (address ends with "pump")
@@ -152,24 +161,26 @@ pump:
   cooldown_min: 60           # don't buy the same token again within an hour
   daily_loss_trades: 2       # stop new buys for the day after losing 2 x buy_sol
   reserve_sol: 0.01          # always keep this much SOL for fees
-  slippage_pct: 15
+  slippage_pct: 3
   priority_fee_sol: 0.0002   # per transaction; fixed cost matters on small trades
   pool: auto
   poll_sec: 10
-  price_check_sec: 15
+  price_check_sec: 3
   paper_balance: 1.0
   paper_cost_pct: 2.0        # estimated fees + slippage per side in paper mode
   auto:                      # the bot picks pump.fun tokens itself (DexScreener momentum)
     enabled: true
     scan_sec: 60
-    min_age_min: 15          # skip tokens younger than this
+    min_age_min: 60          # skip tokens younger than this
     max_age_hours: 24
-    min_liquidity_usd: 8000
+    min_liquidity_usd: 30000
     min_mcap_usd: 20000
     max_mcap_usd: 2000000
     min_volume_h1_usd: 15000
     min_change_h1_pct: 5     # rising over the last hour...
-    max_change_h1_pct: 200   # ...but not already up 3x
+    max_change_h1_pct: 50
+    max_change_m5_pct: 10
+    max_turnover: 8
     min_buys_h1: 40
     min_buy_sell_ratio_m5: 1.3
   discovery:                 # auto-pick profitable wallets (needs a Solana Tracker API key)

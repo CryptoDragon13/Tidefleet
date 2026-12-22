@@ -39,7 +39,7 @@ def health_server():
             self.end_headers()
             if ok:
                 e = ENGINE.get("e")
-                self.wfile.write(f"ok last_scan={e.status['last_scan'] if e else None}".encode())
+                self.wfile.write(f"ok pump_guard=v2 last_scan={e.status['last_scan'] if e else None}".encode())
 
         def log_message(self, *a):
             pass
@@ -70,6 +70,21 @@ def copy_loop(engine: Engine):
         except Exception:
             log.exception("copy cycle failed")
         time.sleep(engine.cfg["copy"]["poll_sec"])
+
+
+def pump_exits(engine):
+    # Price checks have their own schedule, independent of discovery and wallet polling.
+    while True:
+        start = time.monotonic()
+        try:
+            engine.pump.manage()
+        except Exception:
+            log.exception("pump exit monitor failed")
+        try:
+            engine.pump.reconcile()
+        except Exception:
+            log.exception("pump receipt reconciliation failed")
+        time.sleep(max(.3, engine.pump.cfg["price_check_sec"] - (time.monotonic()-start)))
 
 
 def pump_loop(engine: Engine):
@@ -110,11 +125,18 @@ def main():
     tg = Telegram()
     engine = Engine(base_cfg, notify=tg.notify)
     ENGINE["e"] = engine
+    if storage.DB:
+        try:
+            storage.put("pump:startup", {"guard": 2, "mode": engine.pump.mode,
+                                        "revision": os.getenv("RAILWAY_GIT_COMMIT_SHA", "")[:12]})
+        except Exception:
+            log.warning("Could not record Pump startup")
     ui = UI(engine, tg)
     tg.start()
     threading.Thread(target=engine.warm_up, daemon=True).start()
     threading.Thread(target=copy_loop, args=(engine,), daemon=True).start()
     threading.Thread(target=venue_check, daemon=True).start()
+    threading.Thread(target=pump_exits, args=(engine,), daemon=True).start()
     threading.Thread(target=pump_loop, args=(engine,), daemon=True).start()
     threading.Thread(target=engine.pump.pipeline_check, daemon=True).start()
     if engine.cfg.get("diagnostics", {}).get("calibrate"):

@@ -76,16 +76,9 @@ class PumpTests(unittest.TestCase):
 
     def test_partial_and_trail(self):
         p = self.p
-        p.buy(
-            dict(
-                mint=M,
-                checked_mode="paper",
-                checked=time.time(),
-                leader="auto",
-                sol=0,
-                price_sol=1,
-            )
-        )
+        token=self.approval()
+        with patch.object(p,'_screen',return_value=None):
+            p.approve(token)
         pos = p.positions()[M]
         original = pos["cost"]
         for price in (1.30, 1.31):
@@ -218,15 +211,61 @@ class PumpTests(unittest.TestCase):
         self.assertAlmostEqual(storage.recent_trades()[0]["pnl_sol"], 0.005)
         p.rpc.send.assert_not_called()
 
-    def test_no_order_after_mode_change(self):
-        self.c["mode"] = "live_v2"
-        self.p.buy(dict(mint=M, checked_mode="paper"))
+    def approval(self):
+        p=self.p
+        p._offer(dict(mint=M, checked_mode='paper', checked=time.time(),
+                      leader='auto', sol=0, price_sol=1))
+        return p.review(p.opportunities()[0][0])[0]
+
+    def test_scan_never_orders(self):
+        p=self.p
+        with patch.object(p,'_dex_list',return_value=[M]),patch.object(p,'token_info',return_value={
+            M:dict(pair={},price_sol=1,liq=45000,symbol="Test")}),patch.object(p,'_metrics',return_value=METRICS),patch.object(p,'_screen',return_value=None),patch.object(p,'_buy') as buy:
+            p.auto_scan(force=True)
+            self.assertEqual(len(p.opportunities()),1)
+            p.handle(dict(mint=M,leader='other',sol=1,type='buy'))
+            buy.assert_not_called()
+            self.assertFalse(p.positions())
+            self.assertEqual(storage.get('pump:last_scan')['matched'],1)
+
+    def test_approval_once(self):
+        token=self.approval()
+        with patch.object(self.p,'_screen',return_value=None):
+            self.p.approve(token)
+            self.p.approve(token)
+        self.assertEqual(len(storage.recent_trades()),1)
         self.p.rpc.send.assert_not_called()
 
+    def test_daily_loss_after_review(self):
+        token=self.approval()
+        with patch.object(self.p,'day_pnl',return_value=-.045257),patch.object(self.p,'_buy') as buy:
+            self.assertIn('المخاطر',self.p.approve(token))
+            buy.assert_not_called()
+
+    def test_expired(self):
+        token=self.approval()
+        with patch('time.monotonic',return_value=1e12),patch.object(self.p,'_buy') as buy:
+            self.p.approve(token)
+            buy.assert_not_called()
+
+    def test_amount_changed(self):
+        token=self.approval()
+        self.c['size_pct']=1
+        with patch.object(self.p,'_screen',return_value=None),patch.object(self.p,'_buy') as buy:
+            self.p.approve(token)
+            buy.assert_not_called()
+
+    def test_no_order_after_mode_change(self):
+        token=self.approval()
+        self.c['mode']='live_v2'
+        with patch.object(self.p,'_buy') as buy:
+            self.p.approve(token)
+            buy.assert_not_called()
+
     def test_stale_quote(self):
-        self.p.buy(
-            dict(mint=M, leader="auto", checked_mode="paper", checked=time.time() - 20)
-        )
+        token=self.approval()
+        with patch.object(self.p,'_screen',return_value='السعر تغير'):
+            self.p.approve(token)
         self.assertFalse(self.p.positions())
 
     def test_trade_timeout(self):

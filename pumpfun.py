@@ -13,6 +13,8 @@
   wrong transaction coming back from the API.
 """
 import logging
+import secrets
+from collections import Counter
 import pump_risk as risk
 import threading
 import time
@@ -79,6 +81,8 @@ class PumpTrader:
         self._auto_at = 0.0
         self._risk_failed = set()
         self.scan_lock = threading.Lock()
+        self.offers = {}
+        self.confirmations = {}
         self._bal_at_try = 0.0
         self._cleanup_at = time.time()
         self.auto_last = (0.0, [])                # last scan: [(mint, info, reason or None)]
@@ -509,9 +513,9 @@ class PumpTrader:
                         self.sell(mint, "LEADER", mode=mode, leader_ev=ev)
             return
         why = self._prepare(ev)
-        if not why and not self.buy(ev):
-            why = "لم يتأكد الشراء"
-        self.recent.appendleft((time.time(), ev, why or "✅ نسخت"))
+        if not why:
+            self._offer(ev)
+        self.recent.appendleft((time.time(), ev, why or "بانتظار موافقتك"))
         if why:
             log.info("pump skip %s from %s: %s", short(mint), short(ev["leader"]), why)
             return
@@ -668,18 +672,81 @@ class PumpTrader:
         except (solana.RpcError, requests.RequestException, ValueError, TypeError, KeyError, ZeroDivisionError):
             return 'تعذر فحص مخاطر العملة'
 
+    def _prune(self):
+        now = time.monotonic()
+        for cache in (self.offers, self.confirmations):
+            for key, (expires, ev, _) in list(cache.items()):
+                if expires <= now or ev['checked_mode'] != self.mode:
+                    del cache[key]
+
+    def _offer(self, ev):
+        with self.lock:
+            self._prune()
+            if self.mode != ev['checked_mode']:
+                return
+            for key, (_, prior, _) in list(self.offers.items()):
+                if prior['mint'] == ev['mint']:
+                    del self.offers[key]
+            self.offers[secrets.token_hex(10)] = (time.monotonic()+90, dict(ev), None)
+
+    def opportunities(self):
+        with self.lock:
+            self._prune()
+            return [(key, dict(ev)) for key, (_, ev, _) in list(self.offers.items())[-6:]]
+
+    def review(self, key):
+        with self.lock:
+            self._prune()
+            offer = self.offers.pop(key, None)
+            if not offer:
+                return 'انتهت الفرصة، افحص من جديد'
+            expires, ev, _ = offer
+            why = self.skip_reason(ev)
+            if why:
+                return why
+            size = self.trade_size()
+            if not risk.valid(size):
+                return 'تعذر حساب المبلغ'
+            token = secrets.token_hex(12)
+            self.confirmations[token] = (min(expires, time.monotonic()+30), ev, size)
+            return token, dict(ev), size
+
+    def approve(self, token):
+        with self.lock:
+            self._prune()
+            request = self.confirmations.pop(token, None)
+            if not request:
+                return 'انتهت الموافقة أو سبق استخدامها. افحص من جديد.'
+            expires, ev, size = request
+            why = self.skip_reason(ev)
+            if why:
+                return why
+        why = self._screen(ev)
+        if why:
+            return why
+        with self.lock:
+            if time.monotonic() >= expires or self.mode != ev['checked_mode'] or self.trade_size() != size:
+                return 'انتهت المهلة أو تغير الوضع أو المبلغ. افحص من جديد.'
+            ev['approval_until'] = expires
+            if self._buy(ev, approved_size=size):
+                self.offers.clear()
+                self.confirmations.clear()
+                return 'تم تسجيل الشراء'
+            return 'لم يتأكد الشراء. راجع السجل والعمليات المعلقة قبل المحاولة.'
+
     def auto_scan(self, force=False):
         if not self.scan_lock.acquire(False):
-            return
+            return False
         try:
             self._scan(force)
+            return True
         finally:
             self.scan_lock.release()
 
     def _scan(self, force):
-        """Look at pump.fun tokens on DexScreener and buy the strongest one that passes every filter."""
+        """Rank candidates and create short-lived proposals only."""
         a = self.cfg.get("auto") or {}
-        if not a.get("enabled") or not self.cfg.get("enabled", True):
+        if not force and (not a.get("enabled") or not self.cfg.get("enabled", True)):
             return
         if not force and time.time() - self._auto_at < a["scan_sec"]:
             return
@@ -701,7 +768,9 @@ class PumpTrader:
         cool = storage.get("pump:cool", {}) or {}
         held = set(self.positions())
         decided = []
-        for m, t, _ in ok:
+        with self.lock:
+            self.offers = {k:v for k,v in self.offers.items() if v[1]['leader'] != 'auto'}
+        for m, t, _ in ok[:3]:
             if m in held or time.time() - cool.get(m, 0) < self.cfg["cooldown_min"] * 60:
                 decided.append((m, t, "معايا أو اتداولت قريب"))
                 continue
@@ -711,13 +780,16 @@ class PumpTrader:
             ev = {"type": "buy", "mint": m, "sol": 0.0, "tokens": 0.0, "leader": "auto", "time": time.time(),
                   "price_sol": t["price_sol"], "liq": t["liq"], "why": why, "symbol": t["symbol"]}
             reason = self._prepare(ev)
-            if not reason and not self.buy(ev):
-                reason = "لم يتأكد الشراء"
-            self.recent.appendleft((time.time(), ev, reason or "🤖 اشتريت"))
-            decided.append((m, t, reason or "🤖 اشتريت"))
-            break                                          # at most one buy per scan
+            if not reason:
+                self._offer(ev)
+            self.recent.appendleft((time.time(), ev, reason or "بانتظار موافقتك"))
+            decided.append((m, t, reason or "للمراجعة"))
         done = {m for m, _, _ in decided}
-        self.auto_last = (time.time(), decided + [x for x in scan if x[0] not in done])
+        self.auto_last = (time.time(), decided + [(m,t,r or "لم يُفحص بالكامل") for m,t,r in scan if m not in done])
+        summary = dict(at=time.time(), mode=self.mode, listed=len(mints), priced=len(scan),
+                       matched=len(ok), reasons=dict(Counter(r for _,_,r in self.auto_last[1])),
+                       entries="approval", candidates=[str(t.get("symbol"))[:24] for _,t,_ in decided])
+        storage.put("pump:last_scan", summary)
 
     # ---------------- trading ----------------
     def _portal(self, action: str, mint: str, amount, in_sol: bool, slippage: float) -> bytes:
@@ -747,7 +819,7 @@ class PumpTrader:
         if spend > max_spend:
             raise TradeError(f"العملية كانت هتصرف {spend / L:.4f} SOL (الحد {max_spend / L:.4f})، رفضتها للأمان")
         if action == 'buy' and (self.e.paused() or self.mode != 'live' or not self.e.live_allowed()
-                                or time.time()-context['checked'] > 10):
+                                or time.time()-context['checked'] > 10 or time.monotonic() >= context.get('approval_until',0)):
             raise TradeError('إشارة منتهية أو التداول متوقف')
         if action == 'sell' and (not sim.get('lamports_after') or spend >= 0):
             raise TradeError('المحاكاة لا تظهر عائد بيع موجب')
@@ -811,7 +883,7 @@ class PumpTrader:
                     if pos and res['sig'] in (pos.get('sig'), pos.get('last_sell')):
                         raise TradeError('راجع حفظ المعاملة '+item['sig'])
                     elif item['action']=='buy' and not pos:
-                        self.buy(ctx, res)
+                        self._buy(ctx, receipt=res)
                     elif item['action']=='sell' and pos:
                         self.sell(mint, ctx['reason'], 'live', receipt=res)
                     elif ctx.get('reason') == 'ORPHAN':
@@ -887,17 +959,14 @@ class PumpTrader:
         if paper is not None:
             self._paper = paper
 
-    def buy(self, ev, receipt=None):
-        with self.lock:
-            if not receipt and ev.get('checked_mode') != self.mode:
-                return
-            return self._buy(ev, receipt)
-
-    def _buy(self, ev, receipt=None):
+    def _buy(self, ev, receipt=None, approved_size=None):
+        # Only approve() can initiate a buy. Receipt recovery never broadcasts.
         cfg, mint, mode = self.cfg, ev['mint'], 'live' if receipt else self.mode
         symbol = ev.get('symbol') or short(mint)
         if not receipt:
             size = self.trade_size(mode)
+            if mode != ev.get('checked_mode') or size != approved_size:
+                return
             if (time.time()-ev.get('checked', 0)>10 or self.skip_reason(ev)
                     or risk.budget(cfg, size, self.positions(mode), self.day_pnl(mode), mode=='live')):
                 return

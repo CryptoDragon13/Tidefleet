@@ -39,7 +39,7 @@ def health_server():
             self.end_headers()
             if ok:
                 e = ENGINE.get("e")
-                self.wfile.write(f"ok pump_guard=v2 last_scan={e.status['last_scan'] if e else None}".encode())
+                self.wfile.write(f"ok pump_guard=v3 last_scan={e.status['last_scan'] if e else None}".encode())
 
         def log_message(self, *a):
             pass
@@ -88,6 +88,10 @@ def pump_exits(engine):
 
 
 def pump_loop(engine: Engine):
+    try:
+        engine.pump.auto_scan(force=True)
+    except Exception:
+        log.exception("initial read-only Pump scan failed")
     while True:
         try:
             engine.pump.cycle()
@@ -127,7 +131,7 @@ def main():
     ENGINE["e"] = engine
     if storage.DB:
         try:
-            storage.put("pump:startup", {"guard": 2, "mode": engine.pump.mode,
+            storage.put("pump:startup", {"guard": 3, "mode": engine.pump.mode,
                                         "revision": os.getenv("RAILWAY_GIT_COMMIT_SHA", "")[:12]})
         except Exception:
             log.warning("Could not record Pump startup")

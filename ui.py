@@ -626,6 +626,11 @@ class UI(PumpUI):
         data = cq.get("data") or ""
         mid = (cq.get("message") or {}).get("message_id")
         self.tg.answer(cq["id"])
+        if data.startswith(("f:review:", "f:approve:")):
+            chat = (cq.get("message") or {}).get("chat") or {}
+            if (chat.get("type") != "private" or chat.get("id") != self.tg.chat
+                    or (cq.get("from") or {}).get("id") != self.tg.chat):
+                return
         try:
             self.route(data, mid)
         except Exception as ex:

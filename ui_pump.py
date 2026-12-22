@@ -79,6 +79,7 @@ class PumpUI:
             lines.append(self._bal_line())
         else:
             lines.append("👛 لسه معملتش محفظة البوت.")
+        lines.append("كل شراء محتاج موافقتك. البيع الوقائي تلقائي.")
         if mode == "paper":
             lines.append("الشراء ورقي. المراكز الحقيقية السابقة تظل تحت المتابعة.")
             lines.append(f"الرصيد الورقي: {pf.paper_balance():,.4f} SOL")
@@ -101,7 +102,7 @@ class PumpUI:
             else:
                 lines.append(f"🎯 الهدف: ${gs['usd']:,.0f} | وصلت: {gs['pnl_sol']:+.4f} SOL")
         auto_on = (c.get("auto") or {}).get("enabled", False)
-        lines.append(f"🤖 البوت بيختار عملات بنفسه: {'✅ شغال' if auto_on else '⬜ متوقف'}"
+        lines.append(f"🤖 الفحص التلقائي: {'✅ شغال' if auto_on else '⬜ متوقف'}"
                      + (f" | آخر فحص: {self.t(pf.auto_last[0])}" if auto_on else ""))
         if not pf.leaders() and not auto_on:
             lines.append("\nℹ️ ضيف محافظ من 👛 المحافظ أو شغّل 🤖 الاختيار التلقائي عشان البوت يبدأ.")
@@ -124,9 +125,9 @@ class PumpUI:
         rows += [[("📈 الصفقات", "f:p"), ("👛 المحافظ", "f:w")],
                  [("⚙️ الإعدادات", "f:s"), ("🔄 تحديث", "f:home")],
                  [("🎯 هدف الربح", "f:g"), ("💸 سحب", "f:wd")],
-                 [("🔎 آخر فحص", "f:a"), ("🧾 السجل", "f:h")],
+                 [("🔎 فرص الشراء", "f:a"), ("🧾 السجل", "f:h")],
                  [("⚡ سرّع البوت (Helius مجاني)" if pf.rpc.public else "⚡ سيرفر سولانا خاص ✅", "f:rpc")],
-                 [(("✅" if (c.get("auto") or {}).get("enabled", False) else "⬜") + " 🤖 يختار عملات بنفسه",
+                 [(("✅" if (c.get("auto") or {}).get("enabled", False) else "⬜") + " 🤖 فحص تلقائي",
                    "s:pump.auto.enabled:t")],
                  [(("✓ " if mode == "paper" else "") + "🧪 ورقي", "f:m:paper"),
                   (("✓ " if mode == "live" else "") + "💰 حقيقي", "f:m:live")],
@@ -330,10 +331,12 @@ class PumpUI:
                 c = pf.cfg
                 bal = self._bal_line() or ""
                 return self.show(f"⚠️ هتشغّل نسخ pump.fun بفلوس حقيقية.\n{bal}\n"
-                                 f"البوت هيشتري ويبيع عملات ميم لوحده بـ {pf.trade_size(network=False):.3f} SOL في الصفقة، "
+                                 f"كل شراء محتاج موافقتك والبيع الوقائي تلقائي. حجم الشراء المتوقع {pf.trade_size(network=False):.3f} SOL في الصفقة، "
                                  f"لحد {c['max_positions']} صفقات مع بعض، والخسارة واردة جدًا.\nمتأكد؟",
                                  keyboard([[("✅ أيوه، شغّل الحقيقي", "f:confirm2:live")], [("🔙 لأ، رجوع", "f:home")]]), mid)
         with pf.lock:
+            pf.offers.clear()
+            pf.confirmations.clear()
             self.e.set("pump.mode", "live_v2" if mode=="live" else mode)
         self.pump_home(mid, header="✅ نسخ pump.fun بقى بفلوس حقيقية." if mode == "live" else "")
 
@@ -341,9 +344,9 @@ class PumpUI:
     def pump_scan_view(self, mid=None):
         pf, a = self.pump, self.pump.cfg.get("auto") or {}
         when, rows_ = pf.auto_last
-        lines = ["🔎 آخر فحص للعملات (🤖 الاختيار التلقائي)",
+        lines = ["🔎 فرص الشراء للعملات (🤖 الاختيار التلقائي)",
                  f"الحالة: {'✅ شغال' if a.get('enabled') else '⬜ متوقف'} | آخر فحص: {self.t(when)}",
-                 "البوت بيبص كل دقيقة على عملات pump.fun الجديدة على DexScreener، وبيشتري الأقوى لو عدّت كل الشروط:",
+                 "الفحص بيرتّب العملات حسب النشاط. راجع عنوان العملة والمبلغ قبل تأكيد الشراء.",
                  f"• عمرها من {a.get('min_age_min')} دقيقة لـ {a.get('max_age_hours')} ساعة، "
                  f"وسيولتها ${a.get('min_liquidity_usd', 0):,.0f} أو أكتر",
                  f"• قيمتها السوقية بين ${a.get('min_mcap_usd', 0):,.0f} و ${a.get('max_mcap_usd', 0):,.0f}",
@@ -351,14 +354,23 @@ class PumpUI:
                  f"{a.get('min_change_h1_pct')}% و {a.get('max_change_h1_pct')}% في الساعة، وطالعة آخر 5 دقايق",
                  f"• الشرا أكتر من البيع بـ {a.get('min_buy_sell_ratio_m5')}x آخر 5 دقايق",
                  "⚠️ ده مش ضمان: عملات كتير بتعدّي الشروط دي وبعدين تقع.", ""]
+        pnl = pf.day_pnl()
+        if pnl <= -pf.cfg["daily_cap_sol"]:
+            lines.insert(1, f"⛔ الشراء متوقف بسبب حد الخسارة اليومي. النتيجة {pnl:+.6f} SOL.")
         if not rows_:
-            lines.append("لسه مفيش فحص.")
+            lines.append("لم تصل أسعار صالحة. جرّب فحص جديد." if when else "لسه مفيش فحص.")
         for m, t, why in rows_[:8]:
             k = t.get("k") or {}
             lines.append(f"• {html.escape(str(t.get('symbol')))}: {k.get('ch_h1', 0):+.0f}%/ساعة | "
                          f"${k.get('vol_h1', 0):,.0f} تداول | ${k.get('mcap', 0):,.0f} ← "
                          f"{html.escape(why or '✅ عدّت الشروط')}")
-        kb = keyboard([[("🔄 افحص دلوقتي", "f:an")], [("🐸 pump.fun", "f:home")]])
+        buttons = []
+        for key, ev in pf.opportunities():
+            name = str(ev.get('symbol') or short(ev['mint']))[:20]
+            buttons.append([(f"مراجعة {name} · {short(ev['mint'])}", "f:review:"+key)])
+        if not buttons:
+            lines.append("لا توجد فرصة متاحة للموافقة حاليًا.")
+        kb = keyboard(buttons + [[("🔄 افحص دلوقتي", "f:an")], [("🐸 pump.fun", "f:home")]])
         self.show("\n".join(lines), kb, mid, html_mode=True)
 
     # ---------- faster Solana server ----------
@@ -515,11 +527,38 @@ class PumpUI:
             self.e.set("pump.buy_sol", v)
             self.e.set("pump.size_pct", 0)
             return self.pump_settings(mid)
+        if a == "cancel" and len(p) == 3:
+            with pf.lock:
+                pf.confirmations.pop(p[2], None)
+            return self.pump_scan_view(mid)
+        if a in ("review","approve") and len(p) == 3:
+            back = [[("🔎 فرص الشراء", "f:a")]]
+            if a == "approve":
+                self.show("براجع السعر وحدود المخاطر…", None, mid)
+                return self.spawn(lambda: self.show(pf.approve(p[2]), keyboard(back), mid))
+            result = pf.review(p[2])
+            if isinstance(result, str):
+                return self.show(result, keyboard(back), mid)
+            token, ev, size = result
+            c = pf.cfg
+            live = ev['checked_mode'] == 'live'
+            label = 'حقيقي' if live else 'ورقي'
+            cap = size*(1+c['slippage_pct']/100)+c['priority_fee_sol']+.006
+            lines = [f"شراء {label} لمرة واحدة", str(ev.get('symbol') or '')[:30], ev['mint'],
+                     f"قيمة الطلب {size:.6f} SOL",
+                     f"آخر سعر {ev['price_sol']:.9g} SOL لكل توكن"]
+            if live:
+                lines += [f"حد تكلفة المحاكاة {cap:.7f} SOL شامل احتياطي الرسوم والحساب",
+                          f"الانزلاق المسموح {c['slippage_pct']}% وقد يتغير السعر قبل التنفيذ."]
+            lines += ["الموافقة صالحة حتى 30 ثانية. البيع الوقائي تلقائي.",
+                      "ممكن تخسر كامل المبلغ."]
+            return self.show("\n".join(lines), keyboard([[(f"تأكيد شراء {label} {size:g} SOL", "f:approve:"+token)], [("إلغاء", "f:cancel:"+token)]]), mid)
         if a == "an":
             m = self.show("⏳ بفحص العملات…", None, mid)
 
             def job():
-                pf.auto_scan(force=True)
+                if not pf.auto_scan(force=True):
+                    return self.show("فحص جارٍ بالفعل. حدّث النتيجة بعد لحظات.", keyboard([[("تحديث", "f:a")]]), m)
                 self.pump_scan_view(m)
             return self.spawn(job)
         if a == "g":
